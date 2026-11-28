@@ -174,11 +174,15 @@ hold raises.
 ## Genome-wide export to coolers
 
 ```bash
-manta_hic infer save-cooler -m head.pth -c microzoi_cache_hg38_all.h5 -t observed.bhic.h5 -o out/ -n 4
-manta_hic infer make-mcool out512/ch_512.cool out2048/ch_2048.cool ... -o ch.mcool
+manta_hic infer save-cooler -m head_2048.pth -c microzoi_cache_hg38_all.h5 -t observed_2048.bhic.h5 -o out/
+manta_hic infer save-cooler -m head_4096.pth -c microzoi_cache_hg38_all.h5 -t observed_4096.bhic.h5 -o out/
+manta_hic infer zoomify-mcool out/*.mcool
 ```
 
-`save-cooler` writes one `.cool` per output channel (`out/<channel>_<resolution>.cool`):
+`save-cooler` writes one `.mcool` per output channel (`out/<channel>.mcool`) and puts the prediction in it as
+the level of the head's resolution (`out/<channel>.mcool::resolutions/2048`). Run it with the heads of
+several resolutions into the same directory and each file collects one predicted level per head, with no
+intermediate files; a level that is already there raises unless `--overwrite`.
 
 - Every chromosome arm is swept with overlapping windows (`--steps` per window length, default 8) and the
   overlaps are averaged. Windows never cross a centromere.
@@ -187,7 +191,9 @@ manta_hic infer make-mcool out512/ch_512.cool out2048/ch_2048.cool ... -o ch.mco
 - Pixel values are `prediction * expected`, with the per-arm expected of the banded `-t` file, so the
   cooler reads like balanced Hi-C; bins carry `weight = 1`.
 - Output is streamed: memory stays bounded and no temporary files are written.
+- Values are float32 rounded to `--mantissa-bits` (default 7: relative error at most 0.4%, a quarter of the
+  size), gzip-compressed.
 
-`make-mcool` stacks the coolers of one channel at several resolutions into an `.mcool`, zoomifying the
-coarsest upward. Whole hg38 on one RTX 4090 takes about 12 min at 2048 bp, 40 min at 512 bp and 4 min at
-16384 bp.
+`zoomify-mcool` adds, in place, the coarse levels above the coarsest prediction (doubling until the genome
+is a few hundred bins), which is what a browser needs to zoom out. Whole hg38 on one RTX 4090 takes about 70 min at 256 bp, 20 min at
+1024 bp and 10 min at 16384 bp, and a track with all seven resolutions is about 20 GB.

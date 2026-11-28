@@ -2,7 +2,7 @@
 
 import click
 
-from .nn.save_cooler import make_mcool_cli, save_cooler_cli
+from .nn.save_cooler import save_cooler_cli, zoomify_mcool_cli
 from .nn.train_manta import train_manta_click
 from .nn.train_microzoi import train_microzoi
 
@@ -156,7 +156,7 @@ def infer():
 
 
 infer.add_command(save_cooler_cli)
-infer.add_command(make_mcool_cli)
+infer.add_command(zoomify_mcool_cli)
 
 
 if __name__ == "__main__":

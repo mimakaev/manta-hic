@@ -147,8 +147,8 @@ Reference material for when you need the details:
 
 | command | does |
 |---|---|
-| `manta_hic infer save-cooler` | predict a whole genome and write one `.cool` per channel |
-| `manta_hic infer make-mcool` | stack predicted coolers of several resolutions into an `.mcool` |
+| `manta_hic infer save-cooler` | predict a whole genome into one `.mcool` per channel, as the resolution level of the head |
+| `manta_hic infer zoomify-mcool` | add the coarse zoom levels to predicted `.mcool` files, in place |
 | `manta_hic io fill-cache` | build a MicroZoi activation cache for a genome |
 | `manta_hic io subsample-cache` | copy a cache keeping fewer runs and/or chromosomes |
 | `manta_hic io make-banded` | convert balanced coolers into a banded training file |
