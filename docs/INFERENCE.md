@@ -1,196 +1,193 @@
-# Spec-based Manta inference
+# Inference
 
-Reference for predicting Hi-C maps (and mutation effects) from a trained Manta model: the layered API, the
-**conventions** the stack relies on, and the design rationale. For a gentle introduction start with the
-`example_notebooks/` instead; this is the deep dive.
+How to predict Hi-C maps, and the effect of sequence edits, with a trained Manta model. Start with the
+`example_notebooks/` for a guided tour; this is the reference.
 
-## Quick start
+## What you need
+
+| object | what it is |
+|---|---|
+| a **head** (`*.pth`) | a trained Manta model for one dataset at one resolution. Self-describing: resolution, window size, channel names, genome and fold set are stored in the file. |
+| an **activation cache** (`microzoi_cache_<genome>_<folds>.h5`) | the MicroZoi output for a genome, precomputed. Stores several stochastic *runs*, both strands, and the MicroZoi weights. |
+| the **reference FASTA** | only for sequence edits (MicroZoi is rerun around each edit). |
+| a **banded Hi-C file** (`*.bhic.h5`), optional | the observed data the head was trained on, to plot against a prediction. |
 
 ```python
 import pysam
-from manta_hic.nn.fetchers import CachedMicrozoiFetcher
-from manta_hic.nn.inference import MantaInference
+from manta_hic import CachedMicrozoiFetcher, MantaInference
 
-fetcher = CachedMicrozoiFetcher("cache.h5", fasta_open=pysam.FastaFile("hg38.fa"))
-infer = MantaInference("saved_model.pth", fetcher, device="cuda:0")  # resolution read from the checkpoint
-
-# One averaged map per condition, at a locus. Silence an enhancer E and a promoter P:
-E = ("inactivate", 22_000_000, 22_005_000)
-P = ("inactivate", 22_600_000, 22_602_000)
-maps, names = infer.predict_region(
-    "chr1", 20_000_000,
-    {"WT": [], "dE": [E], "dP": [P], "dEP": [E, P]},
-    runs=8, rc="average",
-)
-# maps["dE"] - maps["WT"]  ->  the enhancer's effect, [C, 1024, 1024], forward-oriented
+fetcher = CachedMicrozoiFetcher("microzoi_cache_hg38_all.h5", fasta_open=pysam.FastaFile("hg38.fa"))
+infer = MantaInference("head.pth", fetcher, device="cuda:0", target="observed.bhic.h5")
+infer.resolution, infer.n_bins, infer.channel_names, infer.genome, infer.heldout_folds
 ```
 
-## The layers
+**A head works only with the cache of its own genome and fold set.** MicroZoi was trained five times: on
+every fold (`_all`) and with a pair of folds held out (`_12`, `_34`, `_56`, `_70`). A head trained on the
+`_70` cache needs the `_70` cache; to predict a locus the model has not seen, use the head and cache whose
+held-out folds contain it. Caches and heads both record genome and held-out folds, and `MantaInference`
+raises on a mismatch (`check_compat=False` overrides; a file that records nothing is not checked).
 
-| layer | where | what |
+## Wild type: `predict`
+
+```python
+pred = infer.predict("chr1", 20_000_256)        # [channels, 1024, 1024] observed-over-expected, on device
+obs = infer.target("chr1", 20_000_256, adaptive_coarsegrain=True)   # the observed counterpart
+```
+
+The window is `[start_bp, start_bp + n_bins * resolution)`. `start_bp` must be a multiple of 256 bp (the
+MicroZoi bin); the map's bin grid starts there. The model outputs **observed over expected** (O/E), a
+positive ratio; view it as `log2`.
+
+`predict` is deterministic and averages at three levels, all in linear O/E:
+
+| level | argument | what is averaged |
 |---|---|---|
-| **L0** specs | `nn/specs.py` | pure data: `Background`, `Spec`, mutation geometry, the tile pattern, generators (`random_backgrounds`, `variant_specs`, `build_specs`). No torch. |
-| **L1** activations | `nn/fetchers.py` `CachedMicrozoiFetcher.fetch_activations_batch` | specs → activation tensors on GPU (cache read + mutation recompute + splice), dedup'd. |
-| **L2** maps | `nn/inference.py` `MantaInference.infer` / `infer_grouped` | activations → Manta → forward-oriented, channel-sliced maps; `infer_grouped` streams a sweep and averages by tag. |
-| **L3** one call | `nn/inference.py` `MantaInference.predict_region` | generate specs + `infer_grouped` for a locus. The tool you reach for. |
+| runs | `runs=None` (runs 0-3, or all in a smaller cache), an int `k` (runs `0..k-1`) or a list | the **activations** of the cached MicroZoi runs; the head runs once on their mean |
+| strands | `rc="average"` (default), `False` (forward only), `True` (reverse only) | the map from the reverse-complement activations, flipped back, with the forward map |
+| placements | `n_bins=`, `shifts=(0,)` | a region smaller than the model window is centred in it and the window is slid by each shift (in Hi-C bins) |
 
-A *spec* fully describes one inference: a `Background` (cache run, orientation, tile pattern, tile shift) plus
-this sample's `mutations`, output `channels`, and free-form `tags`. Because every knob is resolved, the whole
-pipeline is a deterministic function of the spec.
+```python
+# the recipe used for the maps in the paper: 4 runs, both strands, 3 placements of a 512-bin region
+pred = infer.predict(chrom, start_bp, n_bins=512, shifts=(-64, 0, 64))
+obs = infer.target(chrom, start_bp, n_bins=512)
+```
 
-## Checkpoint format
+Every placement must contain the region (`n_bins + 2 * max|shift| <= infer.n_bins`), so the full window
+admits only `shifts=(0,)`.
 
-Trained checkpoints are **self-describing**: `save_manta_checkpoint` (called by training) writes
-`{"state_dict": ..., "config": {resolution, n_bins, bins_pad, tower_height, output_channels, channel_names?,
-model_params?}}`. `MantaInference` reads everything it needs — resolution, `n_bins`, `bins_pad`,
-`output_channels`, channel names — straight from `config`; a checkpoint plus a fetcher is all you need to
-predict.
+## Sequence edits: `predict_mutations`
+
+```python
+E = ("inactivate", 20_400_000, 20_402_000)
+P = ("inactivate", 20_900_000, 20_901_500)
+maps, names = infer.predict_mutations(
+    "chr1", 20_000_256, {"WT": [], "dE": [E], "dP": [P], "dEP": [E, P]}, rng_seed=0
+)
+effect = (maps["dE"] / maps["WT"]).log2()        # [channels, 1024, 1024]
+```
+
+An edit is a tuple in genomic coordinates:
+
+| edit | meaning |
+|---|---|
+| `("inactivate", lo, hi)` | replace `[lo, hi)` with inert sequence (a quiescent region, 4-nt shuffled). The length-preserving stand-in for a deletion. Random. |
+| `("replace", pos, seq)` | write `seq` at `pos` |
+| `("invert", lo, hi)` | reverse-complement in place |
+| `("shuffleK", lo, hi)` | shuffle preserving K-nucleotide content (`"shuffle"` = `"shuffle2"`). Random. |
+
+**Only length-preserving edits are supported.** The cache is a fixed genomic bin grid; an insertion or a
+deletion would shift everything downstream, and wild type and mutant would no longer be comparable bin by
+bin. Use `inactivate` for a deletion and `replace` to write a sequence over an equally long stretch.
+
+Each condition is predicted on a set of **backgrounds** and the maps are averaged. A background is one
+cached run and strand (`runs`, `rc` as in `predict`), a random shift of the recomputed tiles
+(`max_shift_bins`), and its own realization of the random edits. With `backgrounds="matched"` (default)
+all conditions share every background, so within a background two conditions differ only where their
+edits differ, and the averaged maps can be compared directly. `backgrounds="random"` gives each condition
+its own backgrounds: the spread then shows run-to-run variability, not an effect.
+
+`predict_mutations` calls the head once per background and averages maps, while `predict` averages
+activations and calls the head once. The two wild types differ by far less than two single runs do
+(median 0.005 vs 0.02 in log2 on a 2 kb model); compare a mutant with the `"WT"` of the same call, not
+with `predict`.
+
+Edits must be far enough from the edges for their tiles to fit inside the activations the model reads
+(`infer.fetch_span(start_bp)`: the window plus `bins_pad` bins on each side). With the defaults that is
+about 120 kb of room below an edit and 330 kb above it, so at 512 bp resolution (a 524 kb window) only
+edits near the middle fit. An edit too close to an edge raises.
+
+## Sweeps: the spec layer
+
+`predict_mutations` is a wrapper. A sweep over many elements, or over several heads, is written with
+specs directly (notebook `03_spec_sweeps`).
+
+```python
+import numpy as np
+from manta_hic import build_specs, infer_heads, random_backgrounds
+
+rng = np.random.default_rng(0)
+bgs = random_backgrounds("chr1", 20_000_256, runs=4, reverse="both", mutations_superset={E, P}, rng=rng)
+specs = build_specs(bgs, {"WT": [], "dE": [E], "dEP": [E, P]}, rng=rng, fasta=fetcher.fasta_open)
+
+maps, names = infer.infer(specs)                              # every map, one per spec
+groups = infer.infer_grouped(specs, ["mutation_set"])         # [(tags, mean map, names)], streaming
+for head, head_maps in zip(heads, infer_heads(heads, specs)): # several heads, one activation fetch
+    ...                                                       # reduce head_maps before the next head runs
+```
+
+| layer | function | does |
+|---|---|---|
+| specs | `manta_hic.nn.specs`: `random_backgrounds`, `build_specs` (also `background_for`, `variant_specs`) | plain data, no torch: lay out the tiles, draw shifts, freeze random edits |
+| activations | `CachedMicrozoiFetcher.fetch_activations_batch` / `MantaInference.fetch_activations` | cache read + MicroZoi recompute of the tiles + splice; identical reads and recomputes are done once |
+| maps | `MantaInference.infer`, `infer_grouped`, `maps_from_activations`; `infer_heads` | head forward, reverse maps flipped to forward, channel selection, averaging by tag |
+| one call | `MantaInference.predict_mutations` | all of the above for one window |
+
+- A **`Background`** fixes the cache read and the recompute geometry: `chrom`, `map_start_bp`, `run_idx`,
+  `reverse`, `tile_offset_bins` and the `tiles` to recompute. Build backgrounds from the **superset** of
+  every edit any of their specs will carry, so that all conditions recompute the same tiles.
+- A **`Spec`** is a background plus `mutations` (frozen: no `inactivate`/`shuffle` left), an optional
+  `channels` subset (indices or names) and free-form `tags`.
+- `build_specs(backgrounds, {name: edits})` crosses the two and freezes the random edits once per
+  (background, condition), so averaging over backgrounds also averages over realizations. Tags carry
+  `background` (index) and `mutation_set` (name), plus `background_meta` / `set_meta` if given.
+- `infer_grouped(specs, group_by)` averages the maps that share the `group_by` tags; everything else is
+  averaged over. Memory is one map per group.
+- `infer_heads(heads, specs)` is for many heads on the same loci: the heads must share the fetcher,
+  resolution and window geometry. It is a generator, so only one head's maps are held at a time.
+- **`window_bins`** (in `infer`, `infer_grouped`, `infer_heads`, `predict_mutations`) runs the model on a
+  window smaller than `n_bins`. Heads are trained on windows of several sizes (512 to 1024 bins), so this
+  is a valid input; maps are then `[C, window_bins, window_bins]`. A sweep centred on small elements gains
+  speed and loses little: the cCRE sweep of the paper uses 768 bins. `fetch_activations` + `maps_from_activations` are the two halves if you
+  need to interleave your own code.
 
 ## Conventions
 
-These are load-bearing. Break them and results go subtly wrong rather than crash.
+**Coordinates.** Everything is genomic bp on the forward strand: window starts, edit positions, tiles.
+Activations are on a 256 bp grid, so `start_bp % 256 == 0`; a Hi-C bin is `resolution` bp.
 
-### Orientation (reverse complement) is a **map**-level concern, not an activation-level one
-A reverse spec carries **reverse-complement activations all the way through L1** — the cache read is the
-reverse dataset, and the mutation recompute uses reverse sequence. Those activations are **never flipped to
-"forward"**; Manta consumes them natively and produces a map in the reverse orientation. **L2 flips that map
-back to canonical forward** with `torch.flip(dims=(-2,-1))` — a cheap **GPU** op applied at the L2 boundary,
-right before the map is returned or averaged. So:
+**Orientation.** A reverse background reads reverse-complement activations and the head produces a
+reverse-oriented map; it is flipped back (`flip` of both axes) before it is returned. Every map you
+receive is forward-oriented, whatever `rc` was.
 
-- **Activations stay native (per-spec) orientation.** There is no "forward-canonical activation"; don't try
-  to make one. (This directly answers "does the RC convention hold across activations?" — no.)
-- **Maps are canonicalized to forward** the moment they leave L2. Everything downstream (averaging, plotting,
-  differencing) sees forward-oriented maps, so it can ignore orientation entirely.
-- Orientation is **bookkeeping in the spec** (`bg.reverse`, plain CPU-side data); the model is
-  orientation-agnostic. Averaging forward and reverse (`rc="average"`) is clean *because* both are flipped to
-  forward first.
+**Matched pairs need no pairing logic.** All randomness is resolved when specs are built. Two specs on
+the same background read the same cache window and recompute the same tiles, so they differ only where
+their edits differ.
 
-### Coordinates are **patch** (splice/output) coordinates, not MicroZoi fetch coordinates
-Everything you specify or read — `map_start_bp`, mutation positions, `Background.tiles` — is in genomic bp and
-refers to the **output** window: the bins that are recomputed and **spliced** into the activation array. The
-MicroZoi **input** window (a patch expanded by `crop_mha` on each side, one receptive field ≈ 786 kb wide) is
-an internal detail of the recompute you never specify. "Patch/tile start–end" always means the spliced region;
-the wider sequence fetch is implicit.
+**Tiles.** Around each edit MicroZoi is rerun on whole tiles (1,536 bins = 393 kb of output each, from a
+786 kb input) and the result is spliced into the cached activations, also for the wild type of a matched
+pair. A tile covers each edit with a margin of `soft_causality + max_shift` on both sides (defaults
+256 + 256 bins of 256 bp in `random_backgrounds`; `predict_mutations` uses a 100-bin shift). The
+per-background `tile_offset_bins` then slides the whole pattern by up to `max_shift`, which leaves at
+least `soft_causality` between an edit and the seam with the cache. Nearby edits share a run of tiles.
+The margins are conservative choices, not measured limits. Tiles start at the lower edge of the covered
+interval rather than being centred on it, so at zero shift an edit sits closer to the start of its tile
+than to its end; both margins are still respected.
 
-### Specs are fully resolved → matched pairs are clean *for free*
-Randomness (which run, which shift, which inert sequence) is baked into the spec **when it's generated**, so
-two specs that share a `Background` produce a byte-identical wild-type background and recompute. A WT/mutant
-pair on one background therefore differs **only** where the mutation acts — the engine needs no "pair" logic.
-Corollary: to average over runs/shifts/orientation, generate more specs; to compare conditions, keep the
-`Background` shared (`build_specs(bgs, conditions)`).
+**Errors instead of silent wild type.** A spec whose edit lies outside its background's tiles, or whose
+background has no tiles, is rejected, as is an unfrozen random edit. Before version 0.1 such specs
+returned the wild type.
 
-### The tile pattern is set in L0; L1 only shifts it rigidly
-`Background.tiles` is the concrete MicroZoi brick pattern (greedy-merged, so two nearby mutations share one
-run of tiles; distant ones split). A per-background `tile_offset_bins` **rigidly translates the whole
-pattern** — a pure shift that still augments (each mutation lands at a different phase within its tile). L1
-does no tiling or merging; it shifts and runs. Each tile recomputes only the mutations that fall inside it
-(distant clusters recompute wild-type there, so they cancel in a matched pair).
+**Runs.** A cache run is one MicroZoi pass over the genome with its own sub-bin shift, tile crop and tile
+phase. Run 0 is the same data in the 16-run, 4-run and 1-run caches. Asking for a run the cache does not
+hold raises.
 
-### Patch tolerance = `soft_causality + max_shift` (in **bins**)
-A patch extends `soft_causality_bp + max_shift_bp` beyond each mutation, so after any shift up to `max_shift`
-the mutation stays ≥ `soft_causality` from the recomputed/cached seam. Defaults are **256 bins each** (a
-512-bin tolerance, 256-bin post-shift margin) — conservative heuristics, not empirically tuned. `soft_causality` is the
-assumed reach of a mutation's influence through MicroZoi; `max_shift` is the augmentation shift range.
-
-### Mutations are independent of specs; random ops are *frozen* before use
-Ops: `("replace", pos, seq)`, `("invert", p1, p2)`, `("shuffle[k]", p1, p2)`, `("inactivate", p1, p2)`.
-`inactivate` and `shuffle` are **random**; `freeze_mutations` (and `build_specs`, which calls it per
-(background, condition) cell) resolves them to concrete `replace` tuples. So a random mutation gets a **fresh
-realization per background** — averaging over backgrounds also averages over inert-sequence realizations.
-Length-changing ops (`insert`, deletions) are rejected: the cache is a fixed genomic bin grid.
-
-### Channels are a post-Manta slice
-`Spec.channels` (indices or names, or `None` for all) selects output channels **after** the Manta forward —
-it shrinks the returned stack, not the compute. Names come from the target file's `shortnames`.
-
-### `matched` vs `random` backgrounds (in `predict_region`)
-- **matched** (default): all conditions share each background — synchronized run / tile shift / tiling. The
-  per-replicate difference is the mutation alone; averaging gives a **polished** comparison.
-- **random**: each condition draws its own independent backgrounds and tiles only what it must (wild type
-  stays a pure cache read). Nothing is synchronized, so the spread across conditions reflects the model's
-  **natural variability**, not an isolated effect. Use it to see the noise floor.
-
-## Averaging (`infer_grouped`)
-
-`infer_grouped(specs, group_by)` streams one `Background` at a time (so each cache read happens once and the
-whole sweep is never held in memory), flips RC maps to forward, and folds each into an accumulator keyed by
-the spec's `group_by` **tags**. Everything *not* in `group_by` (runs, shifts, orientation, realizations) is
-averaged. Memory is O(#groups). Rule of thumb: **average maps first, compare after** — the workhorse only
-averages within a group; wt-vs-mut ratios/log-ratios are a post-step on the resulting maps (a per-pair
-log-ratio reducer is a possible future opt-in). `group_by=[]` averages everything into one map.
-
-## API reference (essentials)
-
-**L0 — build specs** (`manta_hic.nn.specs`)
-- `random_backgrounds(chrom, start_bp, *, runs, reverse=False|"both", max_shift_bp=..., mutations_superset=..., rng=None)` → list of `Background` (runs `0..runs-1`, each a random shift; the pattern is laid out once from the superset).
-- `build_specs(backgrounds, conditions, *, rng=None, fasta=None, channels=None, background_meta=None, set_meta=None)` → flat `[Spec]` crossing backgrounds × conditions, freezing each condition per cell; tags carry `{"background": i, "mutation_set": name, **meta}`.
-- `variant_specs(bg, {name: muts})`, `background_for(...)`, `freeze_mutations(muts, *, fasta, chrom, rng)` for lower-level control.
-
-**L1 — activations** (`CachedMicrozoiFetcher`)
-- `fetch_activations_batch(specs, *, resolution, n_bins=1024, bins_pad=128, device) → [Tensor]` — one `[n_channels, window]` per spec; dedups identical cache reads within the batch.
-
-**L2 — maps** (`MantaInference`)
-- `infer(specs, *, batch_size=4) → (maps, names)` — per-spec forward-oriented, channel-sliced maps (small/explicit sweeps).
-- `infer_grouped(specs, group_by, *, batch_size=4) → [(key, mean_map, names)]` — streaming group-average (big sweeps).
-
-**L3 — one call** (`MantaInference`)
-- `predict_region(chrom, start_bp, conditions, *, runs=8, max_shift_bins=100, rc="average", backgrounds="matched", channels=None, rng_seed=None) → (maps, names)` — `conditions` a dict `{name: muts}` (or list, auto-named); returns `{name: forward_map}`.
-
-## Examples
-
-Matched pair, one call:
-```python
-maps, _ = infer.predict_region("chr1", 20_000_000, {"WT": [], "dE": [E]}, runs=8)
-effect = maps["dE"] - maps["WT"]
-```
-
-Explicit sweep you want every map from (no averaging):
-```python
-from manta_hic.nn.specs import random_backgrounds, build_specs
-bgs = random_backgrounds("chr1", 20_000_000, runs=4, reverse="both", mutations_superset={E, P})
-specs = build_specs(bgs, {"WT": [], "dE": [E], "dEP": [E, P]})
-maps, names = infer.infer(specs)            # 12 maps, one per (background, condition)
-```
-
-Natural-variability view (unsynchronized):
-```python
-maps, _ = infer.predict_region("chr1", 20_000_000, {"WT": [], "dE": [E]}, backgrounds="random")
-```
-
-## Genome-wide export to coolers (`manta_hic infer save-cooler`)
-
-Turn a trained checkpoint into browsable genome-wide `.cool`/`.mcool` files (one per output channel):
+## Genome-wide export to coolers
 
 ```bash
-manta_hic infer save-cooler \
-    -m trained_models/hg38/folds_all/2048/4dn-diff.pth \
-    -c microzoi_cache_hg38_all.h5 \
-    -t banded_inputs/hg38/4dn-diff_2048.bhic.h5 \
-    -o out/  -n 4                       # -> out/<channel>_2048.cool, one per channel
-
-# per track, stack the per-resolution predictions into one .mcool (coarsest is zoomified upward):
-manta_hic infer make-mcool out512/ch_512.cool out1024/ch_1024.cool ... -o ch.mcool
+manta_hic infer save-cooler -m head.pth -c microzoi_cache_hg38_all.h5 -t observed.bhic.h5 -o out/ -n 4
+manta_hic infer make-mcool out512/ch_512.cool out2048/ch_2048.cool ... -o ch.mcool
 ```
 
-What it does (`manta_hic/nn/save_cooler.py` + `manta_hic/io/predicted_cooler.py`):
+`save-cooler` writes one `.cool` per output channel (`out/<channel>_<resolution>.cool`):
 
-- Sweeps every chromosome **arm** with overlapping windows (`--steps` per window length, default 8, plus an
-  arm-tail window) and averages the overlaps. Windows never cross arms/centromeres; excluded regions get no
-  pixels.
-- **Averages consistently everywhere**: cache runs `0..n-1` (`--n-runs`, default 4) plus the
-  reverse-complement pass (`--no-reverse` to skip) for every window — deterministic output.
-- Pixel values are `prediction * expected` (per-arm expected from the banded `-t` file), i.e. **balanced-count
-  scale**; the bins carry `weight = 1.0` so balanced-fetch APIs work unchanged. The first two diagonals of the
-  expected are filled from `d=2`.
-- **Single streaming pass, bounded RAM**: window starts only increase, so finalized diagonal-band rows are
-  flushed as pixel chunks into `cooler.create_cooler(..., ordered=True)` iterators — one writer process per
-  channel compresses while the GPU predicts. No temp files, no per-chromosome coolers, no `merge_coolers`.
-- **Cache IO is the dominant cost**, so neighboring windows share one union-span cache read
-  (`--fetch-group`, default 8 — without this the ~90% window overlap is decompressed `steps` times over) and
-  the next group is prefetched on a thread while the model runs. At the defaults the read is fully hidden
-  behind compute; run-averaging depth up to ~8 is essentially free.
-- Prints a per-stage timing summary (fetch wait / model / expected+aggregate / writer wait) so you can see
-  the current bottleneck for your settings.
+- Every chromosome arm is swept with overlapping windows (`--steps` per window length, default 8) and the
+  overlaps are averaged. Windows never cross a centromere.
+- Each window uses the mean activation of cache runs `0..n-1` (`--n-runs`) and both strands
+  (`--no-reverse` to skip), the same recipe as `predict`.
+- Pixel values are `prediction * expected`, with the per-arm expected of the banded `-t` file, so the
+  cooler reads like balanced Hi-C; bins carry `weight = 1`.
+- Output is streamed: memory stays bounded and no temporary files are written.
 
-Whole hg38 at defaults on one RTX 4090: ~12 min at 2048 bp, ~40 min at 512 bp, ~4 min at 16384 bp
-(model-forward-bound at fine resolutions).
+`make-mcool` stacks the coolers of one channel at several resolutions into an `.mcool`, zoomifying the
+coarsest upward. Whole hg38 on one RTX 4090 takes about 12 min at 2048 bp, 40 min at 512 bp and 4 min at
+16384 bp.

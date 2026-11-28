@@ -200,6 +200,7 @@ def populate_microzoi_cache(
     fasta,
     genome,
     chroms=("#", "chrX"),
+    heldout_folds=None,
     params_file=None,
     N_runs=16,
     crop_mha_range=(640, 1024),
@@ -241,6 +242,10 @@ def populate_microzoi_cache(
         construction; training/inference reject a cache whose genome disagrees with the target/model.
     chroms: list of str
         List of chromosome names to populate the cache for.
+    heldout_folds : sequence of int, optional
+        Borzoi folds the MicroZoi model held out of training (``()`` for a model trained on every fold). Stored
+        as a file attr; training and inference then refuse to pair the cache with a Manta head of another fold
+        set. ``None`` leaves it unrecorded (no check).
     params_file : str
         Path to the JSON file with model parameters. Defaults to None (default parameters).
     N_runs : int
@@ -289,6 +294,8 @@ def populate_microzoi_cache(
     with h5py.File(cache_path, "w") as f:
         # Record some basic attributes
         f.attrs["genome"] = genome
+        if heldout_folds is not None:
+            f.attrs["heldout_folds"] = np.array(sorted(int(x) for x in heldout_folds), dtype=np.int64)
         f.attrs["CACHE_OVERHANG_BP"] = CACHE_OVERHANG_BP
         f.attrs["N_runs"] = N_runs
         f.attrs["BIN_BP"] = BIN_BP
@@ -404,3 +411,36 @@ def populate_microzoi_cache(
                     if write_bin_offset != total_bins:
                         raise RuntimeError("Didn't fill the entire dataset - mismatch between chunking and total_bins.")
                     last_thread.join()
+
+
+def subsample_cache(src, dst, *, runs=4, chroms=None):
+    """
+    Copy an activation cache keeping only some runs and/or chromosomes -- a smaller cache for sharing.
+
+    ``runs`` is a count (keep the first ``runs``) or an explicit list of run indices; the kept runs are
+    renumbered ``run0..run{k-1}`` and ``N_runs`` updated. ``chroms`` (optional) restricts the copy to those
+    chromosomes. Root attributes (genome, held-out folds, ...) and the embedded MicroZoi weights are copied
+    verbatim, and datasets chunk-for-chunk without recompression, so the result reads exactly like the source.
+    """
+    with h5py.File(src, "r") as fi:
+        n_src = int(fi.attrs["N_runs"])
+        picked = list(range(runs)) if isinstance(runs, (int, np.integer)) else [int(r) for r in runs]
+        missing = [r for r in picked if f"run{r}" not in fi]
+        if missing:
+            raise ValueError(f"source has runs 0..{n_src - 1}; requested missing runs {missing}")
+        with h5py.File(dst, "w") as fo:
+            for k, v in fi.attrs.items():
+                fo.attrs[k] = v
+            fo.attrs["N_runs"] = len(picked)
+            fi.copy("model_blob", fo)
+            for i, r in enumerate(picked):
+                if chroms is None:
+                    fi.copy(f"run{r}", fo, name=f"run{i}")
+                    continue
+                g = fo.create_group(f"run{i}")
+                for k, v in fi[f"run{r}"].attrs.items():
+                    g.attrs[k] = v
+                for chrom in chroms:
+                    for orientation in ("forward", "reverse"):
+                        fi.copy(f"run{r}/{chrom}_{orientation}", g)
+    return dst

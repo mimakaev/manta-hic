@@ -143,3 +143,17 @@ def test_assemble_mcool(tmp_path):
         np.testing.assert_array_equal(got, want)
     with pytest.raises(ValueError, match="doubling"):
         assemble_mcool([str(tmp_path / "t_1000.cool"), str(tmp_path / "t_4000.cool")], str(tmp_path / "bad.mcool"))
+
+
+def test_round_float32_keeps_requested_precision():
+    from manta_hic.io.predicted_cooler import round_float32
+
+    rng = np.random.default_rng(0)
+    x = np.exp(rng.normal(-8, 3, 10_000)).astype(np.float32)
+    assert round_float32(x, 23) is x or np.array_equal(round_float32(x, 23), x)
+    for keep in (5, 7, 10):
+        y = round_float32(x, keep)
+        assert y.dtype == np.float32
+        assert np.all(y.view(np.uint32) & ((1 << (23 - keep)) - 1) == 0)  # low mantissa bits are zero
+        assert np.abs(y / x - 1).max() <= 2.0 ** -(keep + 1) * 1.0001  # round-to-nearest bound
+    assert np.array_equal(round_float32(np.array([1.9999999], dtype=np.float32), 7), [2.0])  # carry into exponent

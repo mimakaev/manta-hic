@@ -32,8 +32,11 @@ def _deadline(seconds):
 def _models():
     banded = SimpleNamespace(
         pos_to_coord=lambda pos: ("chr1", int(pos) * 1024),
-        window_at=lambda pos, nb: (np.ones((1, nb, nb), np.float32), np.ones((1, nb), np.float32),
-                                   np.ones((1, nb * 5 // 4), np.float32)),
+        window_at=lambda pos, nb: (
+            np.ones((1, nb, nb), np.float32),
+            np.ones((1, nb), np.float32),
+            np.ones((1, nb * 5 // 4), np.float32),
+        ),
     )
     return [SimpleNamespace(banded=banded)]
 
@@ -44,8 +47,7 @@ def _batches(n, nb=16, batch=2):
 
 def _pf(batches, fetch, queue_size=1):
     fetcher = SimpleNamespace(fetch=fetch)
-    return _Prefetcher(batches, _models(), fetcher, bins_pad=2, res=1024, n_runs_fn=lambda: 1,
-                       queue_size=queue_size)
+    return _Prefetcher(batches, _models(), fetcher, bins_pad=2, res=1024, n_runs_fn=lambda: 1, queue_size=queue_size)
 
 
 def _ok_fetch(chrom, s, e, **kw):

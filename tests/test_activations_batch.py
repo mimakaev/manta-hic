@@ -13,6 +13,7 @@ def _stub_fetcher():
     """A fetcher with the cache/model I/O stubbed out, so we exercise only the batching logic."""
     f = object.__new__(CachedMicrozoiFetcher)
     f._reads = []
+    f.fasta_open = object()  # recompute is stubbed; only its presence is checked
 
     def fetch(chrom, fs, fe, *, reverse=False, run_idx=None, device="cpu"):
         f._reads.append((chrom, fs, fe, reverse, run_idx))
@@ -64,3 +65,21 @@ def test_l1_merge_runs():
         (0, step),
         (5 * step, 6 * step),
     ]
+
+
+def test_l1_rejects_mutations_that_would_not_be_recomputed():
+    """A spec whose mutation no tile covers used to come back as silent wild type; now it is an error."""
+    import pytest
+
+    f = _stub_fetcher()
+    mut = (("replace", 22_000_000, "A" * 400),)
+    kw = dict(resolution=RES, n_bins=NB, bins_pad=PAD, device="cpu")
+    with pytest.raises(ValueError, match="no tiles"):
+        f.fetch_activations_batch([Spec(bg=background_for("chr1", 20_000_000, run_idx=0), mutations=mut)], **kw)
+    bg = background_for("chr1", 20_000_000, run_idx=0, mutations_superset=mut)
+    far = (("replace", 23_500_000, "A" * 400),)
+    with pytest.raises(ValueError, match="outside"):
+        f.fetch_activations_batch([Spec(bg=bg, mutations=mut + far)], **kw)
+    f.fasta_open = None
+    with pytest.raises(ValueError, match="fasta"):
+        f.fetch_activations_batch([Spec(bg=bg, mutations=mut)], **kw)

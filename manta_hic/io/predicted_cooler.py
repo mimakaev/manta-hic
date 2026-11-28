@@ -113,8 +113,28 @@ class BandAccumulator:
         return chunks
 
 
-def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, assembly):
-    """Worker-process target: stream pixel chunks from ``queue`` into one cooler (``None`` ends the stream)."""
+def round_float32(arr: np.ndarray, keep_bits: int) -> np.ndarray:
+    """
+    Round a float32 array to ``keep_bits`` of its 23 mantissa bits (round-to-nearest), zeroing the rest.
+
+    The zeroed low bytes compress away (byte-shuffle + gzip), which is what makes a genome-wide predicted
+    cooler a reasonable size: 7 bits (about bfloat16 precision, relative error at most 0.4%) takes a quarter of
+    the space of the full float32. ``keep_bits >= 23`` returns the array unchanged.
+    """
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    drop = 23 - int(keep_bits)
+    if drop <= 0:
+        return arr
+    if keep_bits < 1:
+        raise ValueError("keep_bits must be at least 1")
+    u = arr.view(np.uint32).astype(np.uint64)  # the carry of a round-up moves into the exponent, as it should
+    u = ((u + (1 << (drop - 1))) >> drop) << drop
+    return u.astype(np.uint32).view(np.float32)
+
+
+def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, assembly, mantissa_bits):
+    """Worker-process target: stream pixel chunks from ``queue`` into one cooler (``None`` ends the stream).
+    Values are rounded to ``mantissa_bits`` here, in the writer process, so it overlaps the GPU sweep."""
     bins = cooler.util.binnify(pd.Series(dict(chromsizes_items)), resolution)
     bins["weight"] = 1.0  # predictions are already balanced; a unit weight keeps balanced-fetch APIs working
 
@@ -123,6 +143,7 @@ def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, ass
             item = queue.get()
             if item is None:
                 return
+            item["count"] = round_float32(item["count"], mantissa_bits)
             yield item
 
     cooler.create_cooler(
@@ -130,6 +151,7 @@ def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, ass
         bins,
         chunks(),
         dtypes={"count": "float32"},
+        h5opts={"compression": "gzip", "compression_opts": 4, "shuffle": True},
         assembly=assembly,
         ordered=True,
         symmetric_upper=True,
@@ -150,7 +172,14 @@ class CoolerWriterPool:
     """
 
     def __init__(
-        self, cool_paths: list[str], chromsizes: dict[str, int], resolution: int, *, assembly=None, queue_depth: int = 4
+        self,
+        cool_paths: list[str],
+        chromsizes: dict[str, int],
+        resolution: int,
+        *,
+        assembly=None,
+        mantissa_bits: int = 23,
+        queue_depth: int = 4,
     ):
         ctx = mp.get_context("spawn")
         items = tuple(chromsizes.items())
@@ -158,7 +187,9 @@ class CoolerWriterPool:
         self.queues, self.procs = [], []
         for path in self.paths:
             q = ctx.Queue(queue_depth)
-            p = ctx.Process(target=_write_cooler_from_queue, args=(q, path, items, int(resolution), assembly))
+            p = ctx.Process(
+                target=_write_cooler_from_queue, args=(q, path, items, int(resolution), assembly, int(mantissa_bits))
+            )
             p.start()
             self.queues.append(q)
             self.procs.append(p)

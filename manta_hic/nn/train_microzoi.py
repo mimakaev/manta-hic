@@ -45,9 +45,15 @@ def lr_at(step, total_steps, max_lr, warmup_steps, schedule, min_lr_frac):
 
 
 @click.command(name="microzoi", context_settings={"show_default": True})
-@click.option("--gpu", "-g", default="0", help="GPU number")
-@click.option("--param_file", "-p", help="JSON file with parameters file")
-@click.option("--output_folder", "-o", help="Output folder")
+@click.option("--gpu", "-g", default="0", help="GPU index (sets CUDA_VISIBLE_DEVICES).")
+@click.option(
+    "--param_file",
+    "-p",
+    required=True,
+    help="Params JSON with 'model', 'storage' (training-data location) and 'train' blocks; "
+    "configs/microzoi_v1.json is the recipe of the released trunks.",
+)
+@click.option("--output_folder", "-o", required=True, help="Run directory for checkpoints and logs.")
 @click.option("--continue_training", "-c", is_flag=True, help="Continue training from the last saved epoch")
 @click.option("--val_fold", "-v", default=3, help="Validation fold, or `-1` to skip validation")
 @click.option("--test_fold", "-t", default=4, help="Test fold")
@@ -58,6 +64,7 @@ def lr_at(step, total_steps, max_lr, warmup_steps, schedule, min_lr_frac):
     help="Cap each epoch's training and validation steps (smoke tests/benchmarks)",
 )
 def train_microzoi(gpu, param_file, output_folder, continue_training, val_fold, test_fold, max_steps):
+    """Train the MicroZoi sequence trunk on the Borzoi targets re-expressed at 256 bp (hg38 + mm10)."""
     print(f"Training with GPU: {gpu}")
     print(f"Parameters file: {param_file}")
     print(f"Output folder: {output_folder}")

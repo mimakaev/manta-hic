@@ -94,6 +94,10 @@ class CachedMicrozoiFetcher(object):
             self.genome = genome.decode() if isinstance(genome, bytes) else genome
             # MicroZoi architecture generation of the cached activations; caches without it are first-generation
             self.microzoi_version = int(f.attrs.get("microzoi_version", 1))
+            # Borzoi folds the MicroZoi behind this cache held out of training (() = none); None if unrecorded.
+            # A Manta head is valid only with the cache of its own fold set.
+            folds = f.attrs.get("heldout_folds")
+            self.heldout_folds = None if folds is None else tuple(sorted(int(x) for x in np.atleast_1d(folds)))
 
     def _read_runs(self, chrom, start_bp, end_bp, reverse, run_indices, device):
         """
@@ -239,7 +243,7 @@ class CachedMicrozoiFetcher(object):
         for i in range(0, len(tiles), self.batch_size):  # one pooled pass through MicroZoi (+8 positional ch)
             batch = list_to_tensor_batch(tiles[i : i + self.batch_size], device)
             with torch.no_grad(), torch.autocast(device_type):
-                act = model(batch.permute(0, 2, 1), genome=self.genome or "hg38", offset=0, crop_mha=crop_mha_bins)
+                act = model(batch.permute(0, 2, 1), crop_mha=crop_mha_bins)  # trunk output: genome-agnostic
                 lin = torch.linspace(-1, 1, act.shape[2], device=device).unsqueeze(0).unsqueeze(0)
                 lin = torch.cat([lin.repeat(act.shape[0], 1, 1).pow(p) for p in range(8)], dim=1)
                 act = torch.cat([act, lin], dim=1)
@@ -260,8 +264,8 @@ class CachedMicrozoiFetcher(object):
         specs: list[Spec],
         *,
         resolution: int,
-        n_bins: int = 1024,
-        bins_pad: int = 128,
+        n_bins: int,
+        bins_pad: int,
         device: str = "cuda:0",
     ) -> list[torch.Tensor]:
         """
@@ -275,6 +279,11 @@ class CachedMicrozoiFetcher(object):
         offset-0 tile pattern is rigidly shifted by ``tile_offset_bins``; each run is recomputed from only the
         mutations inside it (a run with none -> wild-type recompute, which makes a matched pair cancel) and
         spliced into a private copy of the cached background. ``bg.tiles is None`` -> pure cache read.
+
+        ``resolution``, ``n_bins`` and ``bins_pad`` are the Manta head's window geometry
+        (:meth:`MantaInference.fetch_activations` fills them in). Every mutation must be frozen and lie
+        inside one run of its Background's tiles; a spec whose mutation would not be recomputed is rejected
+        rather than silently returned as wild type.
 
         Returns one ``[n_channels, n_bins_window]`` tensor per spec, in input order.
         """
@@ -292,12 +301,19 @@ class CachedMicrozoiFetcher(object):
             ck = cache_key(bg)
             reads[ck] = None
             if bg.tiles is None:
+                if spec.mutations:
+                    raise ValueError(
+                        "spec carries mutations but its Background has no tiles, so nothing would be recomputed; "
+                        "build the Background with mutations_superset (random_backgrounds / background_for)"
+                    )
                 plan.append((ck, None))
                 continue
+            if self.fasta_open is None:
+                raise ValueError("recomputing tiles needs the reference sequence: pass fasta_open to the fetcher")
             crops.add(bg.crop_mha_bins)
             shift = int(bg.tile_offset_bins) * BIN_BP
             _chrom, fs, fe = ck[0], ck[1], ck[2]
-            runs = []
+            runs, n_placed = [], 0
             for run_lo, run_hi in self._merge_runs(bg.tiles):
                 win_lo, win_hi = run_lo + shift, run_hi + shift
                 if win_lo < fs or win_hi > fe:  # a mutation too near the map edge pushes its tile out of range
@@ -309,9 +325,16 @@ class CachedMicrozoiFetcher(object):
                 run_muts = tuple(
                     m for m in spec.mutations if run_lo <= mutation_span(m)[0] and mutation_span(m)[1] <= run_hi
                 )
+                n_placed += len(run_muts)
                 job = (bg.chrom, win_lo, win_hi, run_muts or None, bool(bg.reverse))
                 jobs[job] = None
                 runs.append((win_lo, win_hi, job))
+            if n_placed != len(spec.mutations):
+                raise ValueError(
+                    f"{len(spec.mutations) - n_placed} mutation(s) of a spec on {bg.chrom} lie outside its "
+                    f"Background's tiles and would be ignored; build the Background from the superset of all "
+                    f"mutations its specs carry"
+                )
             plan.append((ck, runs))
 
         # --- do the reads and the single pooled recompute -------------------------------------------------- #
@@ -346,13 +369,15 @@ class StochasticHybridFetcher(object):
     values the cache itself was built with (its attributes).
     """
 
-    def __init__(self, cached, *, direct_prob=0.3, max_shift_bp=None, crop_mha_range=None,
-                 microzoi_batch_size=2, device="cuda:0"):
+    def __init__(
+        self, cached, *, direct_prob=0.3, max_shift_bp=None, crop_mha_range=None, microzoi_batch_size=2, device="cuda:0"
+    ):
         self.cached = cached
         self.direct_prob = float(direct_prob)
         self.device = device
         self.genome = cached.genome
         self.microzoi_version = cached.microzoi_version
+        self.heldout_folds = cached.heldout_folds
         self.N_runs = cached.N_runs
         with h5py.File(cached.cache_path, "r") as f:
             self.max_shift_bp = int(max_shift_bp if max_shift_bp is not None else f.attrs.get("max_shift_bp", 128))
@@ -381,8 +406,9 @@ class StochasticHybridFetcher(object):
     def fetch(self, chrom, start_bp, end_bp, reverse=False, run_idx=None, n_runs=1, device="cpu"):
         if run_idx is None and np.random.rand() < self.direct_prob:
             return self._direct(chrom, start_bp, end_bp, reverse).to(device)
-        return self.cached.fetch(chrom, start_bp, end_bp, reverse=reverse, run_idx=run_idx, n_runs=n_runs,
-                                 device=device)
+        return self.cached.fetch(
+            chrom, start_bp, end_bp, reverse=reverse, run_idx=run_idx, n_runs=n_runs, device=device
+        )
 
 
 class SequenceFetcher(object):

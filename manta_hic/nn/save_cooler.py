@@ -27,6 +27,7 @@ from manta_hic.io.banded import BandedHicFile
 from manta_hic.io.predicted_cooler import BandAccumulator, CoolerWriterPool, assemble_mcool
 from manta_hic.nn.fetchers import CachedMicrozoiFetcher
 from manta_hic.nn.inference import MantaInference
+from manta_hic.ops.tensor_ops import torch_device_type
 
 
 def _arm_segments(target: BandedHicFile, chrom: str) -> list[tuple[int, int, int]]:
@@ -75,6 +76,7 @@ def predict_genome_to_coolers(
     batch_windows: int = 2,
     fetch_group: int = 8,
     reverse_average: bool = True,
+    mantissa_bits: int = 7,
     device: str = "cuda:0",
     chroms=None,
     overwrite: bool = False,
@@ -89,15 +91,17 @@ def predict_genome_to_coolers(
     union span, per run and orientation) and the windows are sliced out on the GPU -- without this the same
     activations would be decompressed ``steps`` times, and the cache read is the sweep's dominant cost.
     Output pixels are ``prediction * expected`` (per-arm expected from the banded ``target``), i.e.
-    balanced-count scale. Returns ``{channel_name: cool_path}`` and prints a stage-timing summary
-    (fetch / model / postprocess / writer backpressure) so the current bottleneck is visible.
+    balanced-count scale, stored as float32 rounded to ``mantissa_bits`` of the 23 mantissa bits (7, about
+    bfloat16 precision: relative error at most 0.4% and a quarter of the file size; 23 keeps everything).
+    Returns ``{channel_name: cool_path}`` and prints a stage-timing summary (fetch / model / postprocess /
+    writer backpressure) so the current bottleneck is visible.
     """
     target = BandedHicFile(target) if isinstance(target, (str, os.PathLike)) else target
     fetcher = CachedMicrozoiFetcher(cache_path)
     infer = MantaInference(checkpoint, fetcher, device=device, target=target)
     res, n_bins, pad, C = infer.resolution, infer.n_bins, infer.bins_pad, infer.output_channels
     stride = n_bins // steps
-    run_idx = tuple(range(min(int(n_runs), int(fetcher.N_runs))))
+    run_idx = tuple(infer._resolve_runs(n_runs))  # raises if the cache holds fewer runs
 
     names = infer.channel_names or [f"ch{i}" for i in range(C)]
     paths = {n: os.path.join(out_dir, f"{re.sub(r'[^A-Za-z0-9._-]', '_', n)}_{res}.cool") for n in names}
@@ -149,7 +153,9 @@ def predict_genome_to_coolers(
 
     # one-slot prefetch: the next group's cache read (h5py + Blosc release the GIL) overlaps the GPU forward
     with (
-        CoolerWriterPool(list(paths.values()), chromsizes, res, assembly=infer.genome) as pool,
+        CoolerWriterPool(
+            list(paths.values()), chromsizes, res, assembly=infer.genome, mantissa_bits=mantissa_bits
+        ) as pool,
         ThreadPoolExecutor(max_workers=1) as ex,
     ):
         fut = ex.submit(fetch_task, tasks[0]) if tasks else None
@@ -174,7 +180,7 @@ def predict_genome_to_coolers(
                     acts.append(fwd[:, i0 : i0 + win_bins])
                     if reverse_average:  # rev is the union span flipped, so the window slice flips too
                         acts.append(rev[:, rev.shape[1] - i0 - win_bins : rev.shape[1] - i0])
-                with torch.autocast(infer._device_type()):
+                with torch.autocast(torch_device_type(device)):
                     out = infer.model(torch.stack(acts).float()).float()
                 if reverse_average:  # undo the RC map flip, average with the forward pass
                     out = 0.5 * (out[0::2] + torch.flip(out[1::2], dims=(-2, -1)))
@@ -231,11 +237,28 @@ def predict_genome_to_coolers(
 @click.option("--batch-size", "-b", default=2, help="Windows per model forward (doubled by the reverse pass).")
 @click.option("--fetch-group", default=8, help="Neighboring windows sharing one cache read (union span).")
 @click.option("--no-reverse", is_flag=True, help="Skip the reverse-complement averaging pass.")
+@click.option(
+    "--mantissa-bits",
+    default=7,
+    help="Mantissa bits kept in the stored values (of 23). 7 is about bfloat16: error <= 0.4%, files 4x smaller.",
+)
 @click.option("--device", "-d", default="cuda:0", help="Torch device.")
 @click.option("--chrom", multiple=True, help="Restrict to these chromosomes (default: all with a band).")
 @click.option("--overwrite", is_flag=True, help="Overwrite existing output .cool files.")
 def save_cooler_cli(
-    checkpoint, cache, target, out_dir, n_runs, steps, batch_size, fetch_group, no_reverse, device, chrom, overwrite
+    checkpoint,
+    cache,
+    target,
+    out_dir,
+    n_runs,
+    steps,
+    batch_size,
+    fetch_group,
+    no_reverse,
+    mantissa_bits,
+    device,
+    chrom,
+    overwrite,
 ):
     """Predict genome-wide Hi-C with a trained Manta model and stream one .cool per output channel."""
     paths = predict_genome_to_coolers(
@@ -248,6 +271,7 @@ def save_cooler_cli(
         batch_windows=batch_size,
         fetch_group=fetch_group,
         reverse_average=not no_reverse,
+        mantissa_bits=mantissa_bits,
         device=device,
         chroms=chrom or None,
         overwrite=overwrite,

@@ -1,54 +1,11 @@
 """
-This is a small module that provides access to the training data for the Borzoi model. The data is stored in parquet
-files in the `manta_hic/data` directory, i.e. inside of the library.
+Borzoi training metadata shipped with the package (``manta_hic/data/*.pq``): the training sequences and
+their fold assignment for hg38 and mm10, and the target tables. Folds are what "held-out" means throughout
+manta-hic: MicroZoi and the Manta heads are trained with the same two folds left out.
 
-
-Versioning is slightly unclear, and thus I'm using year to indicate the version of Borzoi data. Current files that I
-downloaded are timestamped in Dec 2023, and were the only version at the time of. Now there is borzoi "v2" data, I
-believe that it is what is referred to "latest" rather than "legacy" here
-https://github.com/calico/borzoi/tree/main?tab=readme-ov-file but I haven't exploerd it in depth yet.
-
-Code that was used to generate the data is below
-
-import polars as pl
-
-seqs = pl.read_csv(
-    f"/ssdhome/magus/work/activities/deep_learning/borzoi_inference/shared/seqs_hg38.bed",
-    has_header=False,
-    separator="\t",
-    new_columns=["chrom", "start", "end", "fold"],
-).with_columns(pl.lit("hg38").alias("genome"))
-
-seqs2 = pl.read_csv(
-    f"/ssdhome/magus/work/activities/deep_learning/borzoi_inference/shared/seqs_mm10.bed",
-    has_header=False,
-    separator="\t",
-    new_columns=["chrom", "start", "end", "fold"],
-).with_columns(pl.lit("mm10").alias("genome"))
-
-targs = pl.read_csv("/home/magus/nn/hg38/targets.txt", separator="\t", columns=(1,2,3,4,5,6,7,8))
-targs2 = pl.read_csv("/home/magus/nn/mm10/targets.txt", separator="\t", columns=(1,2,3,4,5,6,7,8))
-
-fold_df = (
-    seqs.sort("genome", "chrom", "start", "end")
-    .group_by(
-        "genome",
-        "chrom",
-        (pl.col("fold") != pl.col("fold").shift(1).over("genome", "chrom").fill_null(pl.col("fold")))
-        .cum_sum()
-        .alias("index"),
-    )
-    .agg(pl.col("start").min(), pl.col("end").max(), pl.col("fold").first(), pl.col("fold").n_unique().alias("n_folds"))
-    .select("genome", "chrom", "start", "end", "fold", "n_folds")
-    .sort("genome", "chrom", "start")
-)
-assert (fold_df["n_folds"] == 1).all()
-fold_df.write_parquet("saved_datafiles_for_library/borzoi_folds.pq")
-seqs.write_parquet("saved_datafiles_for_library/borzoi_seqs_hg38.pq",compression_level=9)
-seqs2.write_parquet("saved_datafiles_for_library/borzoi_seqs_mm10.pq", compression_level=9)
-targs.write_parquet("saved_datafiles_for_library/borzoi_targs_hg38.pq", compression_level=9)
-targs2.write_parquet("saved_datafiles_for_library/borzoi_targs_mm10.pq", compression_level=9)
-
+The tables are the Borzoi release of December 2023 (the only one at the time; ``version="2023"``): the
+``sequences.bed`` of each genome (chrom, start, end, fold) and the first eight columns of ``targets.txt``.
+``borzoi_folds.pq`` merges adjacent same-fold sequences into contiguous fold intervals.
 """
 
 import os
@@ -65,8 +22,6 @@ fold_df = pl.read_parquet(os.path.join(files("manta_hic"), "data", "borzoi_folds
 
 strand_pair_hg38 = targs_hg38["strand_pair"].to_numpy()
 strand_pair_mm10 = targs_mm10["strand_pair"].to_numpy()
-strand_pair_hg38
-strand_pair_mm10
 
 
 def get_seqs_targs(genome, version="2023"):
