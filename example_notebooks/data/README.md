@@ -19,7 +19,7 @@ cd example_notebooks/data
 curl -L -o cache_hg38_chr14_2runs.h5 "https://www.dropbox.com/scl/fi/e16epekvs0vjz2kcwk4za/cache_hg38_chr14_2runs.h5?rlkey=hm4ql129sg9ljxqdx2ik3woxo&dl=1"
 curl -L -o krietenstein_2048.pth     "https://www.dropbox.com/scl/fi/m8gsdk6rb8ax5xsnofkj8/krietenstein_2048.pth?rlkey=7i3iokalnv2lkig51hamc0gff&dl=1"
 curl -L -o krietenstein_2048.bhic.h5 "https://www.dropbox.com/scl/fi/rjvykayzga1luo5dd7azu/krietenstein_2048.bhic.h5?rlkey=el7o90wesehyrsbiif0b8z0f4&dl=1"
-# the same three files are mirrored at http://flemming.mit.edu/manta_files/demo/
+# the same three files are mirrored at https://flemming.mit.edu/manta_files/demo/
 # hg38 reference (public):
 curl -L https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.fa.gz | gunzip > hg38.fa
 samtools faidx hg38.fa   # or: python -c "import pysam; pysam.faidx('hg38.fa')"

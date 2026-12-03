@@ -69,24 +69,24 @@ and a held-out pair to predict loci the model has not seen in training.
 MicroZoi checkpoints (`manta_hic io fill-cache`, about 20 min per run for hg38 on one RTX 4090; see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)).
 
-**Downloads.** Everything is at <http://flemming.mit.edu/manta_files/> (its README describes the folders; take
+**Downloads.** Everything is at <https://flemming.mit.edu/manta_files/> (its README describes the folders; take
 the folder you need rather than mirroring it, the whole is several terabytes):
 
 | what | where | size |
 |---|---|---|
-| trained heads: `manta_heads/<genome>/folds_<set>/<resolution>/<dataset>.pth` | [`paper/models/`](http://flemming.mit.edu/manta_files/paper/models/) | 10 GB in all, ~10 MB a head |
-| MicroZoi checkpoints | [`paper/models/microzoi/`](http://flemming.mit.edu/manta_files/paper/models/microzoi/) | 0.7 GB each |
-| caches, 1 run | [`caches_1run/`](http://flemming.mit.edu/manta_files/caches_1run/) | ~20 GB each |
-| caches, 4 runs | [`caches_4run/`](http://flemming.mit.edu/manta_files/caches_4run/) | ~85 GB each |
-| banded Hi-C files | [`paper/hic/banded/`](http://flemming.mit.edu/manta_files/paper/hic/banded/) | 0.1 to 8 GB each |
-| genome-wide predicted maps (`.mcool`, from 256 bp) | [`predicted_coolers/`](http://flemming.mit.edu/manta_files/predicted_coolers/) | ~20 GB a track |
-| demo set of the notebooks | [`demo/`](http://flemming.mit.edu/manta_files/demo/) | 2.4 GB |
+| trained heads: `manta_heads/<genome>/folds_<set>/<resolution>/<dataset>.pth` | [`paper/models/`](https://flemming.mit.edu/manta_files/paper/models/) | 10 GB in all, ~10 MB a head |
+| MicroZoi checkpoints | [`paper/models/microzoi/`](https://flemming.mit.edu/manta_files/paper/models/microzoi/) | 0.7 GB each |
+| caches, 1 run | [`caches_1run/`](https://flemming.mit.edu/manta_files/caches_1run/) | ~20 GB each |
+| caches, 4 runs | [`caches_4run/`](https://flemming.mit.edu/manta_files/caches_4run/) | ~85 GB each |
+| banded Hi-C files | [`paper/hic/banded/`](https://flemming.mit.edu/manta_files/paper/hic/banded/) | 0.1 to 8 GB each |
+| genome-wide predicted maps (`.mcool`, from 256 bp) | [`predicted_coolers/`](https://flemming.mit.edu/manta_files/predicted_coolers/) | ~20 GB a track |
+| demo set of the notebooks | [`demo/`](https://flemming.mit.edu/manta_files/demo/) | 2.4 GB |
 
 For example, the genome-wide human cache and the Micro-C head at 2048 bp:
 
 ```bash
-wget http://flemming.mit.edu/manta_files/caches_1run/microzoi_cache_hg38_all.h5
-wget http://flemming.mit.edu/manta_files/paper/models/manta_heads/hg38/folds_all/2048/krietenstein.pth
+wget https://flemming.mit.edu/manta_files/caches_1run/microzoi_cache_hg38_all.h5
+wget https://flemming.mit.edu/manta_files/paper/models/manta_heads/hg38/folds_all/2048/krietenstein.pth
 ```
 
 The models are also in the Zenodo record of the paper. The example notebooks download the demo set (one head,
