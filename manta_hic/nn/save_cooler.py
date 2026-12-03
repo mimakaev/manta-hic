@@ -3,10 +3,11 @@ Genome-wide Manta prediction -> cooler export (the ``manta_hic infer`` CLI).
 
 ``save-cooler`` sweeps every chromosome arm of a trained checkpoint's genome with overlapping windows,
 averages the overlaps, multiplies the model's observed-over-expected output by the banded target file's
-per-arm expected (so the maps read like real balanced Hi-C), and streams one genome-wide ``.cool`` per output
-channel -- in a single pass, with per-channel writer processes compressing while the GPU predicts (see
-``manta_hic/io/predicted_cooler.py``). ``make-mcool`` then stacks per-resolution predictions of one track
-into a browsable ``.mcool`` (the coarsest level is additionally zoomified upward).
+per-arm expected (so the maps read like real balanced Hi-C), and streams the genome-wide map of each output
+channel into that channel's ``.mcool`` as one resolution level -- in a single pass, with per-channel writer
+processes compressing while the GPU predicts (see ``manta_hic/io/predicted_cooler.py``). Running it with the
+heads of several resolutions into the same directory builds multi-resolution files with no copying;
+``zoomify-mcool`` then adds the coarse levels above the coarsest prediction, in place.
 
 Averaging is done consistently everywhere: a fixed set of cache runs (``--n-runs``, default 4, runs
 ``0..n-1``) plus the reverse-complement pass, for every window.
@@ -20,13 +21,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import click
+import h5py
 import numpy as np
 import torch
 
 from manta_hic.io.banded import BandedHicFile
-from manta_hic.io.predicted_cooler import BandAccumulator, CoolerWriterPool, assemble_mcool
+from manta_hic.io.predicted_cooler import BandAccumulator, CoolerWriterPool, add_zoom_levels
 from manta_hic.nn.fetchers import CachedMicrozoiFetcher
 from manta_hic.nn.inference import MantaInference
+from manta_hic.ops.tensor_ops import torch_device_type
 
 
 def _arm_segments(target: BandedHicFile, chrom: str) -> list[tuple[int, int, int]]:
@@ -75,13 +78,19 @@ def predict_genome_to_coolers(
     batch_windows: int = 2,
     fetch_group: int = 8,
     reverse_average: bool = True,
+    mantissa_bits: int = 7,
     device: str = "cuda:0",
     chroms=None,
     overwrite: bool = False,
     progress=print,
 ) -> dict[str, str]:
     """
-    Predict the whole genome with a trained Manta checkpoint and write one ``.cool`` per output channel.
+    Predict the whole genome with a trained Manta checkpoint into one ``.mcool`` per output channel.
+
+    Each channel's map becomes the level ``resolutions/<resolution>`` of ``<out_dir>/<channel>.mcool``; the
+    file is created if needed and other levels in it are untouched, so calling this with the heads of several
+    resolutions builds a multi-resolution file. A level that already exists raises unless ``overwrite``, which
+    removes it first (HDF5 does not give the space back; ``h5repack`` does).
 
     Overlapping windows (``steps`` per window length) are averaged; each window averages ``n_runs`` fixed
     cache runs and, with ``reverse_average``, the reverse-complement pass. Consecutive windows overlap by
@@ -89,22 +98,30 @@ def predict_genome_to_coolers(
     union span, per run and orientation) and the windows are sliced out on the GPU -- without this the same
     activations would be decompressed ``steps`` times, and the cache read is the sweep's dominant cost.
     Output pixels are ``prediction * expected`` (per-arm expected from the banded ``target``), i.e.
-    balanced-count scale. Returns ``{channel_name: cool_path}`` and prints a stage-timing summary
-    (fetch / model / postprocess / writer backpressure) so the current bottleneck is visible.
+    balanced-count scale, stored as float32 rounded to ``mantissa_bits`` of the 23 mantissa bits (7, about
+    bfloat16 precision: relative error at most 0.4% and a quarter of the file size; 23 keeps everything).
+    Returns ``{channel_name: mcool_path}`` and prints a stage-timing summary (fetch / model / postprocess /
+    writer backpressure) so the current bottleneck is visible.
     """
     target = BandedHicFile(target) if isinstance(target, (str, os.PathLike)) else target
     fetcher = CachedMicrozoiFetcher(cache_path)
     infer = MantaInference(checkpoint, fetcher, device=device, target=target)
     res, n_bins, pad, C = infer.resolution, infer.n_bins, infer.bins_pad, infer.output_channels
     stride = n_bins // steps
-    run_idx = tuple(range(min(int(n_runs), int(fetcher.N_runs))))
+    run_idx = tuple(infer._resolve_runs(n_runs))  # raises if the cache holds fewer runs
 
     names = infer.channel_names or [f"ch{i}" for i in range(C)]
-    paths = {n: os.path.join(out_dir, f"{re.sub(r'[^A-Za-z0-9._-]', '_', n)}_{res}.cool") for n in names}
-    exists = [p for p in paths.values() if os.path.exists(p)]
-    if exists and not overwrite:
-        raise FileExistsError(f"output exists (pass overwrite): {exists[0]}")
+    paths = {n: os.path.join(out_dir, f"{re.sub(r'[^A-Za-z0-9._-]', '_', n)}.mcool") for n in names}
     os.makedirs(out_dir, exist_ok=True)
+    level = f"resolutions/{res}"
+    for path in paths.values():
+        if not os.path.exists(path):
+            continue
+        with h5py.File(path, "r+") as f:
+            if level in f:
+                if not overwrite:
+                    raise FileExistsError(f"{path} already holds the {res} bp level (pass overwrite)")
+                del f[level]
 
     chroms = list(chroms) if chroms else target.chroms
     if unknown := [c for c in chroms if c not in target.chrom_start]:
@@ -149,7 +166,9 @@ def predict_genome_to_coolers(
 
     # one-slot prefetch: the next group's cache read (h5py + Blosc release the GIL) overlaps the GPU forward
     with (
-        CoolerWriterPool(list(paths.values()), chromsizes, res, assembly=infer.genome) as pool,
+        CoolerWriterPool(
+            list(paths.values()), chromsizes, res, assembly=infer.genome, mantissa_bits=mantissa_bits
+        ) as pool,
         ThreadPoolExecutor(max_workers=1) as ex,
     ):
         fut = ex.submit(fetch_task, tasks[0]) if tasks else None
@@ -174,7 +193,7 @@ def predict_genome_to_coolers(
                     acts.append(fwd[:, i0 : i0 + win_bins])
                     if reverse_average:  # rev is the union span flipped, so the window slice flips too
                         acts.append(rev[:, rev.shape[1] - i0 - win_bins : rev.shape[1] - i0])
-                with torch.autocast(infer._device_type()):
+                with torch.autocast(torch_device_type(device)):
                     out = infer.model(torch.stack(acts).float()).float()
                 if reverse_average:  # undo the RC map flip, average with the forward pass
                     out = 0.5 * (out[0::2] + torch.flip(out[1::2], dims=(-2, -1)))
@@ -225,19 +244,39 @@ def predict_genome_to_coolers(
     required=True,
     help="Banded .bhic.h5 the model was trained on (supplies expected + chromosome table).",
 )
-@click.option("--out-dir", "-o", type=click.Path(), required=True, help="Output directory for the .cool files.")
+@click.option("--out-dir", "-o", type=click.Path(), required=True, help="Output directory, <channel>.mcool each.")
 @click.option("--n-runs", "-n", default=4, help="Cache runs to average (runs 0..n-1, consistently everywhere).")
 @click.option("--steps", default=8, help="Overlapping windows per window length (stride = n_bins/steps).")
 @click.option("--batch-size", "-b", default=2, help="Windows per model forward (doubled by the reverse pass).")
 @click.option("--fetch-group", default=8, help="Neighboring windows sharing one cache read (union span).")
 @click.option("--no-reverse", is_flag=True, help="Skip the reverse-complement averaging pass.")
+@click.option(
+    "--mantissa-bits",
+    default=7,
+    help="Mantissa bits kept in the stored values (of 23). 7 is about bfloat16: error <= 0.4%, files 4x smaller.",
+)
 @click.option("--device", "-d", default="cuda:0", help="Torch device.")
 @click.option("--chrom", multiple=True, help="Restrict to these chromosomes (default: all with a band).")
-@click.option("--overwrite", is_flag=True, help="Overwrite existing output .cool files.")
+@click.option("--overwrite", is_flag=True, help="Replace this resolution level where a file already holds it.")
 def save_cooler_cli(
-    checkpoint, cache, target, out_dir, n_runs, steps, batch_size, fetch_group, no_reverse, device, chrom, overwrite
+    checkpoint,
+    cache,
+    target,
+    out_dir,
+    n_runs,
+    steps,
+    batch_size,
+    fetch_group,
+    no_reverse,
+    mantissa_bits,
+    device,
+    chrom,
+    overwrite,
 ):
-    """Predict genome-wide Hi-C with a trained Manta model and stream one .cool per output channel."""
+    """Predict genome-wide Hi-C with a trained Manta model into one .mcool per output channel.
+
+    Adds the head's resolution as a level of <out-dir>/<channel>.mcool; run it with the heads of several
+    resolutions into the same directory, then `zoomify-mcool` the files."""
     paths = predict_genome_to_coolers(
         checkpoint,
         cache,
@@ -248,6 +287,7 @@ def save_cooler_cli(
         batch_windows=batch_size,
         fetch_group=fetch_group,
         reverse_average=not no_reverse,
+        mantissa_bits=mantissa_bits,
         device=device,
         chroms=chrom or None,
         overwrite=overwrite,
@@ -257,13 +297,13 @@ def save_cooler_cli(
         click.echo(f"{name}: {path}")
 
 
-@click.command(name="make-mcool", context_settings={"show_default": True})
-@click.argument("coolers", nargs=-1, required=True, type=click.Path(exists=True))
-@click.option("--output", "-o", type=click.Path(), required=True, help="Output .mcool path.")
-@click.option("--min-zoom-bins", default=256, help="Stop zoomifying once the genome has fewer bins than this.")
-@click.option("--chunksize", default=20_000_000, help="Zoomify chunk size (pixels).")
-@click.option("--nproc", "-p", default=8, help="Zoomify worker processes.")
-def make_mcool_cli(coolers, output, min_zoom_bins, chunksize, nproc):
-    """Stack per-resolution predicted COOLERS of one track into an .mcool (zoomifying the coarsest upward)."""
-    resolutions = assemble_mcool(list(coolers), output, min_zoom_bins=min_zoom_bins, chunksize=chunksize, nproc=nproc)
-    click.echo(f"{output}: resolutions {resolutions}")
+@click.command(name="zoomify-mcool", context_settings={"show_default": True})
+@click.argument("mcools", nargs=-1, required=True, type=click.Path(exists=True))
+@click.option("--min-zoom-bins", default=256, help="Stop once the genome has fewer bins than this.")
+@click.option("--chunksize", default=20_000_000, help="Aggregation chunk size (pixels).")
+@click.option("--nproc", "-p", default=8, help="Worker processes.")
+def zoomify_mcool_cli(mcools, min_zoom_bins, chunksize, nproc):
+    """Add the coarse zoom levels above the coarsest predicted level of each of MCOOLS, in place."""
+    for path in mcools:
+        resolutions = add_zoom_levels(path, min_zoom_bins=min_zoom_bins, chunksize=chunksize, nproc=nproc)
+        click.echo(f"{path}: resolutions {resolutions}")

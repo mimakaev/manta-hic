@@ -124,8 +124,9 @@ def test_cache_blob_round_trip(tmp_path):
         create_microzoi_model_from_cache(tmp_path / "bad.h5", device="cpu")
 
 
-@pytest.mark.parametrize("head_version,cache_version,ok", [(None, 1, True), (None, 2, False), (2, 2, True),
-                                                           (2, 1, False), (1, None, True)])
+@pytest.mark.parametrize(
+    "head_version,cache_version,ok", [(None, 1, True), (None, 2, False), (2, 2, True), (2, 1, False), (1, None, True)]
+)
 def test_manta_rejects_cache_of_other_microzoi_version(tmp_path, head_version, cache_version, ok):
     m = manta_from_preset("opt1M", n_bins=256, bins_pad=64, output_channels=2, tower_height=1)
     save_manta_checkpoint(m, tmp_path / "h.pth", model_params=MANTA_PRESETS["opt1M"], microzoi_version=head_version)

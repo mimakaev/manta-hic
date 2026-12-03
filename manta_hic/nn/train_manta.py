@@ -53,10 +53,10 @@ from manta_hic.nn.fetchers import CachedMicrozoiFetcher, SequenceFetcher, Stocha
 from manta_hic.nn.manta import MANTA_PRESETS, Manta, save_manta_checkpoint
 from manta_hic.ops.hic_ops import (
     coarse_grained_mse_loss,
-    plain_mse_loss,
     coarsegrained_hic_corrs,
     create_expected_matrix,
     hic_hierarchical_loss,
+    plain_mse_loss,
 )
 from manta_hic.ops.tensor_ops import torch_device_type
 
@@ -299,6 +299,7 @@ def train_manta_multi(
     if len(genomes) != 1:
         raise ValueError(f"all models in one run must share a genome (genomes={genomes})")
     genome = next(iter(genomes))
+    heldout_folds = () if val_fold < 0 else tuple(sorted({val_fold, test_fold} - {-1}))
     microzoi_version = None  # of the activation cache; recorded in every checkpoint (None: trained from sequence)
     if from_sequence:
         # End-to-end (Akita-style) baseline: one-hot sequence in, no activation cache. The conv
@@ -315,13 +316,20 @@ def train_manta_multi(
         caches = set(s["cache_path"] for s in specs)
         if len(caches) != 1:
             raise ValueError(
-                f"all models in one run must share a cache (caches={caches}); "
-                "run separate invocations per cache"
+                f"all models in one run must share a cache (caches={caches}); run separate invocations per cache"
             )
         fetcher = CachedMicrozoiFetcher(next(iter(caches)))
         microzoi_version = fetcher.microzoi_version
         if fetcher.genome is not None and fetcher.genome != genome:
             raise ValueError(f"cache genome {fetcher.genome!r} != requested {genome!r}")
+        # Fold purity: the head must hold out exactly the folds the cache's MicroZoi held out, otherwise the
+        # "held-out" loci were seen by the trunk (or the head trains on a trunk that never saw its training loci).
+        if fetcher.heldout_folds is not None and set(fetcher.heldout_folds) != set(heldout_folds):
+            raise ValueError(
+                f"the cache's MicroZoi held out folds {list(fetcher.heldout_folds) or 'none'} but this run holds "
+                f"out {list(heldout_folds) or 'none'} (--val-fold {val_fold} --test-fold {test_fold}); train each "
+                f"head on the cache of its own fold set (--val-fold -1 for an 'all' cache)"
+            )
         if direct_prob > 0:
             # continuous on-the-fly augmentation for a fraction of windows (see StochasticHybridFetcher)
             if not fasta:
@@ -331,8 +339,11 @@ def train_manta_multi(
             fetcher.fasta_open = pysam.FastaFile(fasta)
             fetcher.genome = fetcher.genome or genome
             fetcher = StochasticHybridFetcher(fetcher, direct_prob=direct_prob, device=device)
-            print(f"[train] direct-compute augmentation: p={direct_prob}, shift ±{fetcher.max_shift_bp} bp, "
-                  f"crop {fetcher.crop_mha_range}", flush=True)
+            print(
+                f"[train] direct-compute augmentation: p={direct_prob}, shift ±{fetcher.max_shift_bp} bp, "
+                f"crop {fetcher.crop_mha_range}",
+                flush=True,
+            )
 
     probe = BandedHicFile(specs[0]["input_file"])  # resolution + tower height (all models must match)
     res = probe.resolution
@@ -524,6 +535,7 @@ def train_manta_multi(
                     model_params=m.model_arch,
                     genome=m.banded.genome,
                     microzoi_version=microzoi_version,
+                    heldout_folds=heldout_folds,
                     history=m.history,
                     train_meta=meta,
                 )
@@ -613,9 +625,13 @@ file = click.Path(exists=True, dir_okay=False)
 @click.option("--n-epochs", "-e", default=0, help="Epochs (0 = auto by resolution).")
 @click.option("--epoch-multiplier", default=1.0, type=float, help="Scale the epoch count.")
 @click.option("--lr", default=2e-4, help="Learning rate.")
-@click.option("--val-fold", default=3, type=int,
-              help="Validation fold (integer Borzoi id, must be in the file). -1 = NO holdout: train on every "
-                   "fold with no validation (production models on an 'all' cache; --test-fold is then ignored).")
+@click.option(
+    "--val-fold",
+    default=3,
+    type=int,
+    help="Validation fold (integer Borzoi id, must be in the file). -1 = NO holdout: train on every "
+    "fold with no validation (production models on an 'all' cache; --test-fold is then ignored).",
+)
 @click.option("--test-fold", default=4, type=int, help="Test fold (integer Borzoi id, held out, not evaluated here).")
 @click.option("--save-every", default=5, help="Re-save each <name>.pth every N epochs (always at the end).")
 @click.option(
@@ -684,6 +700,7 @@ def train_manta_click(
     direct_prob,
     loss_fn,
 ):
+    """Train one or several Manta heads on a MicroZoi activation cache (see the module docstring)."""
     arch = dict(MANTA_PRESETS[preset])  # size preset, then --params JSON overrides individual keys
     if params:
         arch.update(json.load(open(params)))

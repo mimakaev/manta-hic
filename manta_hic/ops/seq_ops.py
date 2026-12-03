@@ -79,8 +79,8 @@ def onehot_turbo(
     seq_string : str
         A string containing the DNA sequence.
     mutate : list of tuples, optional
-        List of tuple ("replace", position, sequence), ("invert", position, position2),
-        ("insert", position, sequence), or ("shuffle[1-9]", position, position2). Default is None.
+        Length-preserving edits in string coordinates: ("replace", position, sequence),
+        ("invert", position, position2) or ("shuffle[1-9]", position, position2). Default is None.
 
     Returns
     -------
@@ -89,48 +89,6 @@ def onehot_turbo(
     """
     if not seq_string:
         return np.empty((0, 4), dtype=bool)
-
-    # Handle insertions first by modifying the sequence string
-    if mutate:
-        insertions = [(i, m) for i, m in enumerate(mutate) if m[0] == "insert"]
-        if insertions:
-            # Sort insertions by position in reverse order to avoid position shifting issues
-            insertions_sorted = sorted(insertions, key=lambda x: x[1][1], reverse=True)
-            seq_list = list(seq_string)
-            for _, ins in insertions_sorted:
-                pos, ins_seq = ins[1], ins[2]
-                # Insert the sequence at the specified position
-                for j, char in enumerate(reversed(ins_seq)):
-                    seq_list.insert(pos, char)
-            seq_string = "".join(seq_list)
-
-            # Adjust positions of other mutations to account for insertions
-            mutate_adjusted = []
-            for i, m in enumerate(mutate):
-                if m[0] == "insert":
-                    continue  # Skip insertions as they're already processed
-                # Calculate offset from all insertions before this position
-                offset = 0
-                for _, ins in insertions:
-                    ins_pos, ins_seq = ins[1], ins[2]
-                    if m[0] in ["replace", "invert"] or "shuffle" in m[0]:
-                        if ins_pos <= m[1]:
-                            offset += len(ins_seq)
-                        if len(m) > 2 and isinstance(m[2], int) and ins_pos <= m[2]:
-                            # For mutations with two positions (invert, shuffle)
-                            pass  # End position also needs adjustment
-
-                # Create adjusted mutation
-                if m[0] == "replace":
-                    mutate_adjusted.append(("replace", m[1] + offset, m[2]))
-                elif m[0] == "invert" or "shuffle" in m[0]:
-                    # Calculate offset for end position
-                    end_offset = sum(len(ins[2]) for _, ins in insertions if ins[1] <= m[2])
-                    mutate_adjusted.append((m[0], m[1] + offset, m[2] + end_offset))
-                else:
-                    mutate_adjusted.append(m)
-
-            mutate = mutate_adjusted
 
     np_string = np.array([seq_string], dtype="S").view(dtype="S1")
     if mutate:
@@ -150,9 +108,6 @@ def onehot_turbo(
                 shuffled_seq = k_let_shuffle(seq_to_shuffle, shuffle_by).decode()
                 assert len(shuffled_seq) == end - start
                 np_string[start:end] = np.array([shuffled_seq], dtype="S").view(dtype="S1")
-            elif m[0] == "insert":
-                # Already handled above
-                pass
             else:
                 raise ValueError(f"Unknown mutation type {m[0]}.")
 
@@ -188,16 +143,15 @@ def make_seq_1hot(
     reverse : bool, optional
         If True, the sequence is reverse complemented. Default is False.
     mutate : list of tuples, optional
-        List of tuple ("replace", pos, seq), ("invert", pos1, pos2), ("insert", pos, seq),
-        or ("shuffle[1..9]", pos, pos2) Default is None.
+        Length-preserving edits in genomic coordinates: ("replace", pos, seq), ("invert", pos1, pos2)
+        or ("shuffle[1..9]", pos1, pos2). Default is None. ("inactivate", pos1, pos2) is a random op that
+        :func:`freeze_mutations` turns into a "replace" first.
 
     Notes
     -----
     Shuffling preserves exact k-let counts (see :mod:`manta_hic.ops.kshuffle`). Shuffle2 is dinucleotide
-    shuffling (most frequent), so "shuffle" is a shorthand for "shuffle2".
-
-    Insert operation inserts a sequence at a given position, shifting the rest of the sequence.
-    The sequence length will be increased by the length of the inserted sequence.
+    shuffling (most frequent), so "shuffle" is a shorthand for "shuffle2". Edits that change the sequence
+    length (insertions, deletions) are not supported: the activation cache is a fixed genomic bin grid.
 
     """
 
@@ -223,27 +177,19 @@ def make_seq_1hot(
                 if m[1] + len(m[2]) > end:
                     raise ValueError(f"Mutation position {m[1]} is beyond the sequence end {end}.")
                 mutate_new.append(("replace", m[1] - start, m[2]))
-            elif m[0] == "insert":
-                if m[1] < start or m[1] > end:
-                    raise ValueError(f"Insert position {m[1]} is outside the sequence range [{start}, {end}].")
-                mutate_new.append(("insert", m[1] - start, m[2]))
             elif m[0] == "invert" or "shuffle" in m[0]:
                 if m[1] < start or m[2] > end:
                     raise ValueError(f"Mutation positions {m[1]} and {m[2]} are beyond the sequence.")
                 mutate_new.append((m[0], m[1] - start, m[2] - start))
             else:
-                raise ValueError(f"Unknown mutation type {m[0]}.")
+                raise ValueError(
+                    f"Unknown mutation type {m[0]!r} (random ops must be frozen first, see freeze_mutations; "
+                    f"length-changing edits are not supported)."
+                )
 
     seq_1hot = onehot_turbo(seq_dna, mutate=mutate_new)
 
-    # Calculate expected length accounting for insertions
-    expected_len = end - start
-    if mutate_new:
-        for m in mutate_new:
-            if m[0] == "insert":
-                expected_len += len(m[2])
-
-    assert len(seq_1hot) == expected_len, f"Expected length {expected_len}, got {len(seq_1hot)}"
+    assert len(seq_1hot) == seq_len, f"Expected length {seq_len}, got {len(seq_1hot)}"
 
     if reverse:
         return seq_1hot[::-1, ::-1].astype(np.float32)
@@ -277,48 +223,6 @@ def reverse_complement(seq):
 
     # Convert the NumPy array back to a string
     return rev_comp_seq_array.tobytes().decode("ascii")
-
-
-class InMemoryFasta:
-    """
-    A class that preloads chromosome sequences from a FASTA file into memory for faster access.
-
-    Parameters
-    ----------
-    fasta_open : pysam.FastaFile or similar
-        An open FASTA file object that supports the 'fetch' method.
-    chroms : list(str), optional
-        Chromosome names to preload. Default is ["#", "X", "Y"] where "#" is all the numeric chromosomes chr{number}.
-
-    Methods
-    -------
-    fetch(chrom, start, end)
-        Retrieves a subsequence from the preloaded chromosome sequence.
-    get_reference_length(chrom)
-        Retrieves the length of the chromosome sequence (mimics the 'get_reference_length' method of pysam.FastaFile).
-    """
-
-    def __init__(self, fasta_open: pysam.FastaFile, chroms: tuple[str] = ("#", "chrX")):
-        chromsizes = fasta_open.get_reference_length()
-        if "#" in chroms:
-            try_chroms = [f"chr{i}" for i in range(1, 23)]
-            chrom_names = [c for c in try_chroms if c in chromsizes]
-        for chrom in chroms:
-            if chrom not in chromsizes:
-                raise ValueError(f"Chromosome {chrom} not found in FASTA file.")
-            chrom_names.append(chrom)
-
-        self.seqs = {}
-        for chrom in chrom_names:
-            self.seqs[chrom] = fasta_open.fetch(chrom, 0, chromsizes[chrom])
-        self.references = list(self.seqs.keys())  # for compatibility with pysam.FastaFile
-
-    def fetch(self, chrom: str, start: str, end: str) -> str:
-        seq = self.seqs[chrom]
-        return seq[start:end]
-
-    def get_reference_length(self, chrom: str) -> int:
-        return len(self.seqs[chrom])
 
 
 # --------------------------------------------------------------------------- #

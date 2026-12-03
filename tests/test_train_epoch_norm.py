@@ -1,5 +1,6 @@
 """Epoch normalization: total window coverage per epoch is ~2*n_eligible (one forward + one reverse genome
 pass) no matter how many n_bins sizes are trained -- each size draws the same window count."""
+
 import numpy as np
 import pytest
 

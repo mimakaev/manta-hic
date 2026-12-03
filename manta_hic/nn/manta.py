@@ -125,7 +125,7 @@ class Manta(nn.Module):
         self,
         *,
         n_bins=1024,
-        bins_pad=128,
+        bins_pad=64,
         input_channels=1024 + 8,
         channels_1d=512,
         tower_height=2,
@@ -341,6 +341,7 @@ def save_manta_checkpoint(
     model_params=None,
     genome=None,
     microzoi_version=None,
+    heldout_folds=None,
     history=None,
     train_meta=None,
 ):
@@ -356,6 +357,9 @@ def save_manta_checkpoint(
 
     ``microzoi_version`` (optional) is the MicroZoi architecture generation of the activation cache the model
     was trained on; inference rejects a cache of another version. Checkpoints without it are first-generation.
+
+    ``heldout_folds`` (optional) is the Borzoi folds held out of training (``()`` = none) -- those of the
+    MicroZoi behind the training cache; inference rejects a cache of another fold set.
 
     ``history`` (optional) is the per-epoch training log -- a list of small dicts of *mean* metrics (train/val
     loss and mean correlations). Stored right in the checkpoint so the model file IS its own training record; no
@@ -375,6 +379,8 @@ def save_manta_checkpoint(
         config["genome"] = str(genome)
     if microzoi_version is not None:
         config["microzoi_version"] = int(microzoi_version)
+    if heldout_folds is not None:
+        config["heldout_folds"] = sorted(int(f) for f in heldout_folds)
     if channel_names is not None:
         config["channel_names"] = list(channel_names)
     if model_params:

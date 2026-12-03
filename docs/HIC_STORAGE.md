@@ -4,9 +4,9 @@ How Manta's Hi-C *training targets* are stored and fetched. This is the data the
 (loss) and compared to for display — it does **not** touch the model weights, so the storage format can be
 changed freely as long as it reconstructs the same `(hic, weight, exp)` triple the loss consumes.
 
-Read side + sampling: `manta_hic/io/banded.py` (`BandedHicStore`/`BandedHicFile`), tested in
+Read side + sampling: `manta_hic/io/banded.py` (`BandedHicFile`), tested in
 `tests/test_banded.py` and `tests/test_banded_file.py`. Write side: `manta_hic/io/banded_write.py`
-(`coolers_to_banded`), tested in `tests/test_banded_write.py`.
+(`coolers_to_banded`, CLI `manta_hic io make-banded`), tested in `tests/test_banded_write.py`.
 
 ## Band layout
 
@@ -18,7 +18,7 @@ band[c, x, d] = M_c[x, x + d]      for d in 0..n_diag-1   (n_diag = n_bins = 102
 
 A window `[a, a+n)` is reconstructed by symmetry: `M_win[i,j] = band[a + min(i,j), |i−j|]` (a gather;
 `n_diag ≥ n` required). Compared to storing overlapping dense tiles this is ~6× smaller (each contact is
-stored once, only within the band) and has no gaps, so display / `get_slice_by_coords` for an arbitrary
+stored once, only within the band) and has no gaps, so `BandedHicFile.get_window` for an arbitrary
 locus always succeeds.
 
 Stored per chromosome (HDF5 group), gap-free over the whole chromosome:
@@ -35,7 +35,7 @@ There is no baked-in tiling: a start `a` is eligible iff over `[a, a+n)` the `ar
 centromere/arm/chrom-end crossing), the `fold_id` is constant (and the desired fold), and the RMS-over-
 channels windowed mean of `bad` is `< max_bad_fraction`. All three are **1-D prefix-sum window tests**
 (`arm`/`fold`: zero change-points inside the window; `bad`: cumsum windowed mean), so a threshold change
-(`BandedHicStore.eligible_starts(max_bad_fraction=…)`) is free — no re-tiling, no re-writing.
+(`BandedHicFile.eligible_starts(max_bad_fraction=…)`) is free — no re-tiling, no re-writing.
 
 **Target pipeline**: reconstruct the `n×n` count square from `band`, slice `weights[:, a:a+n]`, take
 `exp[:, arm, :n]` → feed the existing `create_expected_matrix(hic, weight, exp)` → `(observed,

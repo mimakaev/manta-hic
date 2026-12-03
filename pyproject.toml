@@ -1,6 +1,6 @@
 [tool.ruff]
 line-length = 120
-exclude = ["build", "obsolete"]
+exclude = ["build"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]  # pycodestyle, pyflakes, warnings, import-sorting
@@ -12,11 +12,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manta-hic"
-version = "0.0.1"
+version = "0.1.0"
 description = "A neural network for reproducing Hi-C data from sequence"
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE", "manta_hic/LLAMA_2_LICENSE.txt"]
 authors = [{ name = "Max Imakaev", email = "mimakaev@gmail.com" }]
 classifiers = [
     "Programming Language :: Python",
@@ -46,15 +46,20 @@ dependencies = [
     # forces a coherent modern numba/numpy stack. Drop only if cooltools ever floors numba itself.
     "numba>=0.60",
 ]
+
+[project.optional-dependencies]
+notebooks = ["matplotlib", "jupyter"]
+dev = ["pytest", "ruff"]
+
+[project.urls]
+Repository = "https://github.com/mimakaev/manta-hic"
 requires-python = ">=3.12"
 
 [project.scripts]
 manta_hic = "manta_hic.cli:cli"
 
-# Package only the library. Without this, setuptools' flat-layout auto-discovery sees the sibling
-# `manta_demo/` directory as a second top-level package and refuses to build ("Multiple top-level packages
-# discovered in a flat-layout"). `tests`/`scripts`/`docs` are on setuptools' default-exclude list; the demo
-# folder is not, so we pin discovery explicitly.
+# Package only the library: pin discovery so that no sibling directory is picked up as a second top-level
+# package by setuptools' flat-layout auto-discovery.
 [tool.setuptools.packages.find]
 include = ["manta_hic*"]
 

@@ -2,10 +2,14 @@
 
 import cooler
 import numpy as np
-import pandas as pd
 import pytest
 
-from manta_hic.io.predicted_cooler import BandAccumulator, CoolerWriterPool, assemble_mcool
+from manta_hic.io.predicted_cooler import (
+    BandAccumulator,
+    CoolerWriterPool,
+    add_zoom_levels,
+    mcool_level,
+)
 
 
 def _naive_band(adds, n_channels, n_diag, chrom_nbins):
@@ -94,10 +98,10 @@ def test_band_accumulator_rejects_bad_adds():
 
 
 def test_writer_pool_roundtrip(tmp_path):
-    """Chunks fed through the writer processes come back verbatim from the finished coolers."""
+    """Chunks fed through the writer processes come back verbatim from that level of the .mcool files."""
     chromsizes = {"chrA": 1000, "chrB": 600}
     resolution, C = 100, 2
-    paths = [str(tmp_path / f"ch{i}.cool") for i in range(C)]
+    paths = [str(tmp_path / f"ch{i}.mcool") for i in range(C)]
     rng = np.random.default_rng(2)
     # two chunks on chrA (10 bins) + one on chrB (global bins 10..15), bin1 <= bin2, ascending
     chunks = [
@@ -112,7 +116,7 @@ def test_writer_pool_roundtrip(tmp_path):
     b1 = np.concatenate([c[0] for c in chunks])
     b2 = np.concatenate([c[1] for c in chunks])
     for i, path in enumerate(paths):
-        clr = cooler.Cooler(path)
+        clr = cooler.Cooler(mcool_level(path, resolution))
         assert clr.binsize == resolution and clr.info["genome-assembly"] == "testasm"
         assert (clr.bins()["weight"][:] == 1.0).all()
         pix = clr.pixels()[:]
@@ -120,26 +124,41 @@ def test_writer_pool_roundtrip(tmp_path):
         np.testing.assert_allclose(pix["count"].values, np.concatenate([c[2][i] for c in chunks]), rtol=1e-6)
 
 
-def _make_cool(path, resolution, chromsizes, seed):
-    bins = cooler.util.binnify(pd.Series(chromsizes), resolution)
-    b1, b2 = np.triu_indices(len(bins))
-    counts = np.random.default_rng(seed).random(len(b1)).astype(np.float32)
-    pix = pd.DataFrame({"bin1_id": b1, "bin2_id": b2, "count": counts})
-    cooler.create_cooler(str(path), bins, pix, dtypes={"count": "float32"}, ordered=True)
-
-
-def test_assemble_mcool(tmp_path):
-    chromsizes = {"chrA": 80_000}
-    for res in (1000, 2000, 4000):
-        _make_cool(tmp_path / f"t_{res}.cool", res, chromsizes, seed=res)
-    out = str(tmp_path / "t.mcool")
-    resolutions = assemble_mcool([str(tmp_path / f"t_{r}.cool") for r in (1000, 2000, 4000)], out, min_zoom_bins=5)
-    listed = sorted(int(u.rsplit("/", 1)[1]) for u in cooler.fileops.list_coolers(out))
-    assert listed == resolutions and resolutions[:4] == [1000, 2000, 4000, 8000]
-    # finer levels are the *predicted* inputs copied verbatim, not aggregates of the base
+def test_levels_accumulate_in_one_mcool_and_zoom(tmp_path):
+    """Two sweeps at different resolutions land in the same file; add_zoom_levels extends it in place."""
+    chromsizes = {"chrA": 64_000}
+    path = str(tmp_path / "t.mcool")
+    written = {}
     for res in (1000, 2000):
-        got = cooler.Cooler(f"{out}::resolutions/{res}").pixels()[:]["count"].values
-        want = cooler.Cooler(str(tmp_path / f"t_{res}.cool")).pixels()[:]["count"].values
-        np.testing.assert_array_equal(got, want)
-    with pytest.raises(ValueError, match="doubling"):
-        assemble_mcool([str(tmp_path / "t_1000.cool"), str(tmp_path / "t_4000.cool")], str(tmp_path / "bad.mcool"))
+        n = 64_000 // res
+        b1, b2 = np.triu_indices(n, m=n)
+        keep = b2 - b1 < 4
+        b1, b2 = b1[keep], b2[keep]
+        counts = np.random.default_rng(res).random((1, len(b1))).astype(np.float32)
+        with CoolerWriterPool([path], chromsizes, res) as pool:
+            pool.put_chunk(b1, b2, counts)
+            pool.finish()
+        written[res] = counts[0]
+    assert cooler.fileops.is_multires_file(path)
+    resolutions = add_zoom_levels(path, min_zoom_bins=5, nproc=1)
+    assert resolutions == [1000, 2000, 4000, 8000]
+    assert add_zoom_levels(path, min_zoom_bins=5, nproc=1) == resolutions  # repeatable
+    for res, want in written.items():  # the predicted levels are untouched
+        np.testing.assert_array_equal(cooler.Cooler(mcool_level(path, res)).pixels()[:]["count"].values, want)
+    coarse = cooler.Cooler(mcool_level(path, 4000)).pixels()[:]["count"].sum()
+    assert (cooler.Cooler(mcool_level(path, 8000)).bins()["weight"][:] == 1.0).all()
+    np.testing.assert_allclose(coarse, written[2000].sum(), rtol=1e-5)  # aggregated from the coarsest prediction
+
+
+def test_round_float32_keeps_requested_precision():
+    from manta_hic.io.predicted_cooler import round_float32
+
+    rng = np.random.default_rng(0)
+    x = np.exp(rng.normal(-8, 3, 10_000)).astype(np.float32)
+    assert round_float32(x, 23) is x or np.array_equal(round_float32(x, 23), x)
+    for keep in (5, 7, 10):
+        y = round_float32(x, keep)
+        assert y.dtype == np.float32
+        assert np.all(y.view(np.uint32) & ((1 << (23 - keep)) - 1) == 0)  # low mantissa bits are zero
+        assert np.abs(y / x - 1).max() <= 2.0 ** -(keep + 1) * 1.0001  # round-to-nearest bound
+    assert np.array_equal(round_float32(np.array([1.9999999], dtype=np.float32), 7), [2.0])  # carry into exponent

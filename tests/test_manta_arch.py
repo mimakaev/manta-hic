@@ -1,5 +1,4 @@
 """final_channels auto-expansion: one preset must work for any output_channels (no per-model override)."""
-import math
 
 import pytest
 import torch
@@ -37,8 +36,9 @@ def test_high_channel_builds_and_roundtrips(tmp_path):
     p = tmp_path / "m.pth"
     save_manta_checkpoint(m, str(p), model_params=MANTA_PRESETS["opt1M"])
     ck = torch.load(p, map_location="cpu", weights_only=False)
-    m2 = manta_from_preset("opt1M", n_bins=256, bins_pad=64,
-                           output_channels=ck["config"]["output_channels"], tower_height=1)
+    m2 = manta_from_preset(
+        "opt1M", n_bins=256, bins_pad=64, output_channels=ck["config"]["output_channels"], tower_height=1
+    )
     m2.load_state_dict(ck["state_dict"], strict=True)  # deterministic expansion -> shapes match on reload
 
 
@@ -63,6 +63,11 @@ def test_checkpoint_records_effective_final_channels(tmp_path):
     ck = torch.load(p, map_location="cpu", weights_only=False)
     assert ck["config"]["model_params"]["final_channels"] == _final_channels(m) == 32
     # feeding the recorded (effective) value back is a no-op: same shapes, strict reload works
-    m2 = Manta(n_bins=256, bins_pad=64, output_channels=13, tower_height=1,
-               **{**MANTA_PRESETS["opt1M"], **{"final_channels": 32}})
+    m2 = Manta(
+        n_bins=256,
+        bins_pad=64,
+        output_channels=13,
+        tower_height=1,
+        **{**MANTA_PRESETS["opt1M"], **{"final_channels": 32}},
+    )
     m2.load_state_dict(ck["state_dict"], strict=True)

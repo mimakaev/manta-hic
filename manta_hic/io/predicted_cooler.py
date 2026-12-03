@@ -8,9 +8,11 @@ no future window can touch it, so the row's accumulated mean is final and can le
 ``O(chrom_bins * n_bins)``) and emits finalized pixel chunks as it goes.
 
 Those chunks stream straight into ``cooler.create_cooler``, which accepts an *iterator* of pixel chunks when
-``ordered=True`` -- so each channel's genome-wide cooler is written in a single pass by a
-:class:`CoolerWriterPool` worker process fed from a queue. No per-chromosome temporary coolers, no
-``cooler.merge_coolers`` step, and compression runs in parallel across channels while the GPU keeps predicting.
+``ordered=True`` -- so each channel's genome-wide map is written in a single pass by a
+:class:`CoolerWriterPool` worker process fed from a queue, directly as one resolution level of that channel's
+``.mcool``. No per-chromosome temporary coolers, no ``cooler.merge_coolers`` step, no stacking of
+per-resolution files afterwards, and compression runs in parallel across channels while the GPU keeps
+predicting. :func:`add_zoom_levels` finishes a file with the coarse levels a browser zooms out to.
 
 This module is imported by the writer worker processes (``spawn``), so it must stay free of torch imports.
 """
@@ -21,10 +23,11 @@ import multiprocessing as mp
 from queue import Full
 
 import cooler
+import h5py
 import numpy as np
 import pandas as pd
 
-__all__ = ["BandAccumulator", "CoolerWriterPool", "assemble_mcool"]
+__all__ = ["BandAccumulator", "CoolerWriterPool", "add_zoom_levels", "mcool_level"]
 
 
 class BandAccumulator:
@@ -113,8 +116,37 @@ class BandAccumulator:
         return chunks
 
 
-def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, assembly):
-    """Worker-process target: stream pixel chunks from ``queue`` into one cooler (``None`` ends the stream)."""
+def round_float32(arr: np.ndarray, keep_bits: int) -> np.ndarray:
+    """
+    Round a float32 array to ``keep_bits`` of its 23 mantissa bits (round-to-nearest), zeroing the rest.
+
+    The zeroed low bytes compress away (byte-shuffle + gzip), which is what makes a genome-wide predicted
+    cooler a reasonable size: 7 bits (about bfloat16 precision, relative error at most 0.4%) takes a quarter of
+    the space of the full float32. ``keep_bits >= 23`` returns the array unchanged.
+    """
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    drop = 23 - int(keep_bits)
+    if drop <= 0:
+        return arr
+    if keep_bits < 1:
+        raise ValueError("keep_bits must be at least 1")
+    u = arr.view(np.uint32).astype(np.uint64)  # the carry of a round-up moves into the exponent, as it should
+    u = ((u + (1 << (drop - 1))) >> drop) << drop
+    return u.astype(np.uint32).view(np.float32)
+
+
+MCOOL_ATTRS = {"format": "HDF5::MCOOL", "format-version": 2}
+
+
+def mcool_level(mcool_path: str, resolution: int) -> str:
+    """URI of one resolution level inside an ``.mcool``."""
+    return f"{mcool_path}::resolutions/{int(resolution)}"
+
+
+def _write_cooler_from_queue(queue, mcool_path, chromsizes_items, resolution, assembly, mantissa_bits):
+    """Worker-process target: stream pixel chunks from ``queue`` into the ``resolution`` level of one
+    ``.mcool``, creating the file if needed (``None`` ends the stream). Values are rounded to ``mantissa_bits``
+    here, in the writer process, so it overlaps the GPU sweep."""
     bins = cooler.util.binnify(pd.Series(dict(chromsizes_items)), resolution)
     bins["weight"] = 1.0  # predictions are already balanced; a unit weight keeps balanced-fetch APIs working
 
@@ -123,13 +155,16 @@ def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, ass
             item = queue.get()
             if item is None:
                 return
+            item["count"] = round_float32(item["count"], mantissa_bits)
             yield item
 
     cooler.create_cooler(
-        cool_path,
+        mcool_level(mcool_path, resolution),
         bins,
         chunks(),
+        mode="a",
         dtypes={"count": "float32"},
+        h5opts={"compression": "gzip", "compression_opts": 4, "shuffle": True},
         assembly=assembly,
         ordered=True,
         symmetric_upper=True,
@@ -138,11 +173,15 @@ def _write_cooler_from_queue(queue, cool_path, chromsizes_items, resolution, ass
         triucheck=False,
         ensure_sorted=False,
     )
+    with h5py.File(mcool_path, "r+") as f:
+        f.attrs.update(MCOOL_ATTRS)
 
 
 class CoolerWriterPool:
     """
-    One writer process + queue per output cooler (channel), so HDF5 compression overlaps the GPU sweep.
+    One writer process + queue per output ``.mcool`` (channel), so HDF5 compression overlaps the GPU sweep.
+    Each writer adds the ``resolution`` level to its file, so sweeps at several resolutions build up one
+    multi-resolution file per channel with no copying; the level must not exist yet.
 
     ``spawn`` is used (workers import only this torch-free module, and a fork after CUDA init is unsafe).
     Feed it with :meth:`put_chunk` (fans a :class:`BandAccumulator` chunk out to every channel) and call
@@ -150,15 +189,24 @@ class CoolerWriterPool:
     """
 
     def __init__(
-        self, cool_paths: list[str], chromsizes: dict[str, int], resolution: int, *, assembly=None, queue_depth: int = 4
+        self,
+        mcool_paths: list[str],
+        chromsizes: dict[str, int],
+        resolution: int,
+        *,
+        assembly=None,
+        mantissa_bits: int = 23,
+        queue_depth: int = 4,
     ):
         ctx = mp.get_context("spawn")
         items = tuple(chromsizes.items())
-        self.paths = list(cool_paths)
+        self.paths = list(mcool_paths)
         self.queues, self.procs = [], []
         for path in self.paths:
             q = ctx.Queue(queue_depth)
-            p = ctx.Process(target=_write_cooler_from_queue, args=(q, path, items, int(resolution), assembly))
+            p = ctx.Process(
+                target=_write_cooler_from_queue, args=(q, path, items, int(resolution), assembly, int(mantissa_bits))
+            )
             p.start()
             self.queues.append(q)
             self.procs.append(p)
@@ -198,35 +246,31 @@ class CoolerWriterPool:
                 p.join()
 
 
-def assemble_mcool(
-    cool_paths: list[str], out_path: str, *, min_zoom_bins: int = 256, chunksize: int = 20_000_000, nproc: int = 8
+def add_zoom_levels(
+    mcool_path: str, *, min_zoom_bins: int = 256, chunksize: int = 20_000_000, nproc: int = 8
 ) -> list[int]:
     """
-    Combine same-track predicted coolers (one per resolution) into one ``.mcool``.
+    Add the coarse zoom levels to a predicted ``.mcool``, in place.
 
-    The *coarsest* input is zoomified upward (doubling until the genome has fewer than ``min_zoom_bins`` bins),
-    which also copies it in as the base layer; the finer inputs -- genuine predictions, better than aggregating
-    a finer one -- are then copied in as-is. Returns the sorted resolution list of the output.
+    The levels already in the file are predictions, each from the head trained at that resolution. This
+    aggregates the coarsest of them upward by doubling until the genome has fewer than ``min_zoom_bins`` bins,
+    which is what a browser needs to zoom out. Levels that exist are left alone, so it is safe to repeat.
+    Returns the sorted resolutions of the file.
     """
-    by_res = {}
-    for path in cool_paths:
-        res = cooler.Cooler(path).binsize
-        if res in by_res:
-            raise ValueError(f"two inputs at resolution {res}: {by_res[res]} and {path}")
-        by_res[res] = path
-    resolutions = sorted(by_res)
-    coarsest = resolutions[-1]
-    for fine, coarse in zip(resolutions, resolutions[1:]):
-        if coarse != 2 * fine:
-            raise ValueError(f"input resolutions must form a doubling chain, got {resolutions}")
-    genome_bp = cooler.Cooler(by_res[coarsest]).chromsizes.sum()
-    zooms = []
-    res = coarsest * 2
-    while genome_bp // res >= min_zoom_bins:
-        zooms.append(int(res))
+    have = sorted(int(u.rsplit("/", 1)[1]) for u in cooler.fileops.list_coolers(mcool_path))
+    if not have:
+        raise ValueError(f"{mcool_path} holds no resolution level")
+    genome_bp = int(cooler.Cooler(mcool_level(mcool_path, have[-1])).chromsizes.sum())
+    res = have[-1]
+    while genome_bp // (2 * res) >= min_zoom_bins:
+        cooler.coarsen_cooler(
+            mcool_level(mcool_path, res), mcool_level(mcool_path, 2 * res), 2, chunksize, nproc=nproc, mode="r+"
+        )
         res *= 2
-    zooms = zooms or [int(coarsest * 2)]  # zoomify_cooler needs >= 1 level (it also copies in the base layer)
-    cooler.zoomify_cooler(by_res[coarsest], out_path, zooms, chunksize=chunksize, nproc=nproc)
-    for res in resolutions[:-1]:
-        cooler.fileops.cp(by_res[res], f"{out_path}::resolutions/{res}")
-    return sorted(resolutions + zooms)
+        have.append(res)
+        with h5py.File(mcool_path, "r+") as f:  # unit weights, as on the predicted levels
+            bins = f[f"resolutions/{res}/bins"]
+            bins.create_dataset("weight", data=np.ones(len(bins["start"])), compression="gzip")
+    with h5py.File(mcool_path, "r+") as f:
+        f.attrs.update(MCOOL_ATTRS)
+    return have

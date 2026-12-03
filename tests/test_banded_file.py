@@ -10,7 +10,6 @@ import h5py
 import hdf5plugin
 import numpy as np
 import pytest
-import torch
 
 from manta_hic.io.banded import (
     BandedHicFile,

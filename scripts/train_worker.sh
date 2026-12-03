@@ -13,14 +13,14 @@
 # models + train.log go to
 #   $MANTA_ROOT/trained_models/<genome>/folds_<folds>/<res>/
 # A resolution whose output folder already exists is SKIPPED -- delete partials manually to retrain.
-# Overridable env: MANTA_ROOT, BATCH_SIZE, TMP_BANDED (needs up to ~45 GB for hg38@256, ~15 GB mm10;
+# Required env: MANTA_ROOT. Overridable: BATCH_SIZE, TMP_BANDED (needs up to ~45 GB for hg38@256, ~15 GB mm10;
 # put it on a DISK-backed path if /tmp is tmpfs), EPOCH_MULT.
 
 set -euo pipefail
 
 GENOME=${1:?usage: train_worker.sh <hg38|mm10> <gpu-id>}
 GPU=${2:?usage: train_worker.sh <hg38|mm10> <gpu-id>}
-MANTA_ROOT=${MANTA_ROOT:-/net/levsha/scratch2/max/2026_manta}
+MANTA_ROOT=${MANTA_ROOT:?set MANTA_ROOT to the folder holding banded_inputs/ and receiving trained_models/}
 BATCH_SIZE=${BATCH_SIZE:-4}                 # 8 OOMs on 24 GB at coarse resolutions
 TMP_BANDED=${TMP_BANDED:-/tmp/manta_banded/$GENOME}
 RES_ORDER=(2048 1024 4096 512 8192 256 16384)
