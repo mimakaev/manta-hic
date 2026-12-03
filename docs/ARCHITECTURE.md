@@ -92,6 +92,8 @@ which is also what `MantaInference(target=…)` reads to plot predictions agains
 
 ## Training
 
+[`TRAINING.md`](TRAINING.md) is the step-by-step guide; in short:
+
 1. **Targets**: `manta_hic io make-banded` turns balanced coolers (one per channel) into a banded file.
 2. **Cache**: `manta_hic io fill-cache -m microzoi_70.pth -f hg38.fa -g hg38 --heldout-folds 7,0 -c cache.h5`.
 3. **Head**: `manta_hic train manta -i data_2048.bhic.h5 -c cache.h5 -o out/ --val-fold 7 --test-fold 0`

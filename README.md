@@ -137,8 +137,10 @@ Reference material for when you need the details:
 
 - [`docs/INFERENCE.md`](docs/INFERENCE.md) — the inference API, the conventions (coordinates, orientation,
   matched pairs, tiles), sweeps, and genome-wide export to coolers.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the two-model design, the activation cache, fold sets,
-  resolutions, and how to train.
+- [`docs/TRAINING.md`](docs/TRAINING.md) — training a model on your own contact maps, step by step, and the
+  hardware it needs.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the two-model design, the activation cache, fold sets and
+  resolutions.
 - [`docs/HIC_STORAGE.md`](docs/HIC_STORAGE.md) — the banded (`.bhic.h5`) Hi-C storage used for targets.
 
 ## Command line
